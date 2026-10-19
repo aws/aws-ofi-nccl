@@ -790,7 +790,7 @@ public:
 
 	/* NVTX tracing support - public for macro access (parallel to RDMA struct pattern) */
 #if HAVE_NVTX_TRACING
-	nvtxDomainHandle_t nvtx_domain[NCCL_OFI_N_NVTX_DOMAIN_PER_COMM];
+	nvtxDomainHandle_t nvtx_domain[NCCL_OFI_N_NVTX_DOMAIN_PER_COMM] = {};
 #endif
 };
 

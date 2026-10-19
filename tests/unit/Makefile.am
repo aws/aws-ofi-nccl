@@ -33,7 +33,8 @@ noinst_PROGRAMS = \
 	spsc_ring \
 	mpsc_ring \
 	gin_close_progress \
-	gin_cq_math
+	gin_cq_math \
+	gin_comm_id_lifecycle
 
 if WANT_PLATFORM_AWS
 noinst_PROGRAMS += aws_platform_mapper
@@ -79,6 +80,7 @@ mpsc_ring_SOURCES = $(base_sources) mpsc_ring.cpp
 gin_write_req_SOURCES = $(base_sources) gin_write_req.cpp
 gin_cq_math_SOURCES = $(base_sources) gin_cq_math.cpp
 gin_close_progress_SOURCES = $(base_sources) gin_close_progress.cpp
+gin_comm_id_lifecycle_SOURCES = $(base_sources) gin_comm_id_lifecycle.cpp
 
 TESTS = $(noinst_PROGRAMS)
 endif
