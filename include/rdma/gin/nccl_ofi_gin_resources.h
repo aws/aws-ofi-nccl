@@ -138,6 +138,13 @@ public:
 	 */
 	int process_cq();
 
+	/* Select the pooled request type once; post() and retries use its vtable. */
+	using write_req_factory = nccl_net_ofi_gin_write_req_t *(*)(
+		nccl_ofi_gin_resources &, struct fid_ep *, void *, size_t, void *, uint64_t,
+		fi_addr_t, uint64_t, uint64_t, void *, uint64_t);
+	write_req_factory make_write_req;
+	bool get_is_cxi() const { return is_cxi; }
+
 	/**
 	 * Close Libfabric endpoint object. For non-endpoint-MR providers, this
 	 * should be done before memory can be deregistered.
@@ -156,6 +163,7 @@ private:
 
 	/* Cached from param at construction; avoids mutex in CQ loop */
 	size_t cq_process_max_iter;
+	bool is_cxi = false;
 
 	using process_completions_fn = int (nccl_ofi_rdma_gin_ep_t::*)(
 		struct fi_cq_data_entry *cq_entry, fi_addr_t *src_addrs, uint64_t num_cqes,

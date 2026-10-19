@@ -398,8 +398,17 @@ int nccl_ofi_rdma_gin_put_comm::regMrSymLocal(nccl_ofi_mr_ckey_ref ckey, void *d
 
 	auto *mr_handle = new nccl_ofi_rdma_gin_symm_mr_handle {};
 
-	NCCL_OFI_TRACE(NCCL_NET, "regMrSymDmaBuf ptr %p size %zu type %d handle %p",
-		       data_ptr, size, type, mr_handle);
+	NCCL_OFI_TRACE(NCCL_NET,
+		       "regMrSymDmaBuf ptr %p size %zu type %d handle %p ckey %s "
+		       "base %p len %zu align_off %zu",
+		       data_ptr,
+		       size,
+		       type,
+		       mr_handle,
+		       nccl_ofi_mr_ckey_type_str(ckey),
+		       (void *)nccl_ofi_mr_ckey_baseaddr(ckey),
+		       (size_t)nccl_ofi_mr_ckey_len(ckey),
+		       (size_t)((uintptr_t)data_ptr % mr_cache_alignment));
 
 	/**
 	 * Local registration with the endpoint
@@ -709,7 +718,7 @@ int nccl_ofi_rdma_gin_put_comm::iputSignal(uint64_t srcOff, nccl_ofi_gin_symm_mr
 		rank_comm.has_pending_ack_request = true;
 	}
 
-	/* Two flags drive doorbell coalescing; both set in the size branch below.
+	/* Two flags drive doorbell coalescing on providers other than CXI:
 
 	     aggregate  NCCL's per-op hint that another op for this peer is already
 	                queued, so batching this op's doorbell is worthwhile.
@@ -723,13 +732,13 @@ int nccl_ofi_rdma_gin_put_comm::iputSignal(uint64_t srcOff, nccl_ofi_gin_symm_mr
 
 	   A single-stripe op also rides the open pinned rail (if any) so its
 	   doorbell batches with the ops already queued there. A multi-stripe
-	   (large) op never defers or pins: it stripes across all rails and rings
+	   (large) op never defers or pins: it stripes across rails and rings
 	   each one.
 
-	   No hang: defer implies aggregate, and NCCL ends every batch with a
-	   non-aggregate op. That op does not defer and is forced onto the pinned
-	   rail, so it rings the deferred doorbell. The rotation boundary is a
-	   second flush point. */
+	   The flush relies on NCCL ending each batch with a non-aggregate op.
+	   That op does not defer and is forced onto the pinned rail, so it
+	   rings the deferred doorbell. The rotation boundary is a second flush
+	   point. CXI does not defer or pin. */
 	bool defer = false;
 
 	/* Determine how many segments to send */
@@ -778,37 +787,39 @@ int nccl_ofi_rdma_gin_put_comm::iputSignal(uint64_t srcOff, nccl_ofi_gin_symm_mr
 		nccl_net_ofi_xfer_info_t *xfers = schedule->rail_xfer_infos;
 		uint16_t num_xfers = schedule->num_xfer_infos;
 
-		if (num_xfers == 1 && pinned_rail_id >= 0) {
-			/* A pin is open: a prior op left a deferred (un-rung)
-			   doorbell on pinned_rail_id. Land this single-stripe op on
-			   that same rail so the batch continues and the eventual
-			   non-deferring op (the rotation boundary, or the app
-			   clearing the aggregate hint) flushes it there; otherwise
-			   the scheduler would round-robin us elsewhere and strand
-			   the pinned rail. Overwriting xfers[0] is safe: num_xfers
-			   == 1, so there is no second stripe to collide with here. */
-			xfers[0].rail_id = static_cast<uint16_t>(pinned_rail_id);
-		} else if (num_xfers > 1 && pinned_rail_id >= 0) {
-			/* A multi-stripe op ran while a pin was open. It does not
-			   defer, so update_pin() releases the pin below; the pinned
-			   rail's deferred doorbell must be rung now or it strands. A
-			   striped op rings a doorbell on every rail it touches -- but
-			   with num_stripes < num_rails it may not touch pinned_rail_id.
-			   If so, redirect one stripe onto it (stripes carry distinct
-			   rails, so this only swaps a rail, never doubles one). */
-			bool touches_pin = false;
-			for (uint16_t i = 0; i < num_xfers; i++) {
-				if (xfers[i].rail_id == pinned_rail_id) {
-					touches_pin = true;
-					break;
+		if (!gin_ep.get_is_cxi()) {
+			if (num_xfers == 1 && pinned_rail_id >= 0) {
+				/* A pin is open: a prior op left a deferred (un-rung)
+				   doorbell on pinned_rail_id. Land this single-stripe op on
+				   that same rail so the batch continues and the eventual
+				   non-deferring op (the rotation boundary, or the app
+				   clearing the aggregate hint) flushes it there; otherwise
+				   the scheduler would round-robin us elsewhere and strand
+				   the pinned rail. Overwriting xfers[0] is safe: num_xfers
+				   == 1, so there is no second stripe to collide with here. */
+				xfers[0].rail_id = static_cast<uint16_t>(pinned_rail_id);
+			} else if (num_xfers > 1 && pinned_rail_id >= 0) {
+				/* A multi-stripe op ran while a pin was open. It does not
+				   defer, so update_pin() releases the pin below; the pinned
+				   rail's deferred doorbell must be rung now or it strands. A
+				   striped op rings a doorbell on every rail it touches -- but
+				   with num_stripes < num_rails it may not touch pinned_rail_id.
+				   If so, redirect one stripe onto it (stripes carry distinct
+				   rails, so this only swaps a rail, never doubles one). */
+				bool touches_pin = false;
+				for (uint16_t i = 0; i < num_xfers; i++) {
+					if (xfers[i].rail_id == pinned_rail_id) {
+						touches_pin = true;
+						break;
+					}
+				}
+				if (!touches_pin) {
+					xfers[0].rail_id = static_cast<uint16_t>(pinned_rail_id);
 				}
 			}
-			if (!touches_pin) {
-				xfers[0].rail_id = static_cast<uint16_t>(pinned_rail_id);
-			}
+			defer = (num_xfers == 1) && aggregate &&
+				(pinned_rail_run + 1 < GIN_REQS_PER_DOORBELL);
 		}
-		defer = (num_xfers == 1) && aggregate &&
-			(pinned_rail_run + 1 < GIN_REQS_PER_DOORBELL);
 
 		nseg += num_xfers;
 		assert_always(nseg > 0);
@@ -822,15 +833,18 @@ int nccl_ofi_rdma_gin_put_comm::iputSignal(uint64_t srcOff, nccl_ofi_gin_symm_mr
 			const uint16_t rail = xfer_info->rail_id;
 			void *desc = fi_mr_desc(src_mhandle->get_mr(rail));
 
-			/* FI_MORE defers this rail's doorbell: for the first stripe of a
-			   put+signal (the metadata send that follows flushes it), or while
-			   deferring, to batch with the next op on the pinned rail. A striped
-			   op never defers, so it rings per stripe. */
+			/* On providers other than CXI, FI_MORE defers this rail's
+			   doorbell: for the first stripe of a put+signal (the metadata
+			   send that follows flushes it), or while deferring, to batch
+			   with the next op on the pinned rail. A striped op never
+			   defers to a later operation. */
 			uint64_t wr_flags = FI_REMOTE_CQ_DATA;
-			if ((has_signal && rail_it == 0) || defer)
+			if (!gin_ep.get_is_cxi() && ((has_signal && rail_it == 0) || defer)) {
 				wr_flags |= FI_MORE;
+			}
 
-			auto write_req = get_resources().get_req_from_pool<nccl_net_ofi_gin_write_req_t>(
+			auto write_req = gin_ep.make_write_req(
+				get_resources(),
 				gin_ep.get_rail(rail).ofi_ep.get(),
 				(void *)((uintptr_t)src + xfer_info->offset), xfer_info->msg_size,
 				desc, data, rank_comm.address[rail],
@@ -849,7 +863,7 @@ int nccl_ofi_rdma_gin_put_comm::iputSignal(uint64_t srcOff, nccl_ofi_gin_symm_mr
 			ret = write_req->post();
 			if (OFI_UNLIKELY(ret != 0)) {
 				if (ret == -FI_EAGAIN) {
-					/* SQ full: queue for retry (FI_MORE dropped on retry). */
+					/* SQ full: queue for retry (fi_writemsg drops FI_MORE). */
 					get_resources().add_pending_req(write_req);
 					continue;
 				}
@@ -867,11 +881,12 @@ int nccl_ofi_rdma_gin_put_comm::iputSignal(uint64_t srcOff, nccl_ofi_gin_symm_mr
 		}
 		scheduler->release_schedule(schedule);
 	} else {
-		/* Signal-only: no data write, inherently single rail (pin-eligible). */
-		rail_id = (pinned_rail_id >= 0)
+		/* Signal-only: no data write, inherently single rail (pin-eligible
+		   except on CXI). */
+		rail_id = (!gin_ep.get_is_cxi() && pinned_rail_id >= 0)
 			? static_cast<uint16_t>(pinned_rail_id)
 			: get_resources().get_next_rail();
-		defer = aggregate &&
+		defer = !gin_ep.get_is_cxi() && aggregate &&
 			(pinned_rail_run + 1 < GIN_REQS_PER_DOORBELL);
 	}
 
@@ -906,9 +921,10 @@ int nccl_ofi_rdma_gin_put_comm::iputSignal(uint64_t srcOff, nccl_ofi_gin_symm_mr
 			metadata_send->signal_value = 0;
 		}
 
-		/* Rings the pinned write's doorbell too -- unless this op is
-		   deferring, in which case the send is also deferred and flushed
-		   by a later op on this rail. */
+		/* On providers other than CXI, the metadata send rings the pinned
+		   write's doorbell too -- unless this op is deferring, in which case
+		   the send is also deferred and flushed by a later op on this rail.
+		   CXI sends do not defer. */
 		const bool defer_doorbell = defer;
 		nccl_net_ofi_gin_metadata_send_req_t *send_req;
 		send_req = get_resources().get_req_from_pool<nccl_net_ofi_gin_metadata_send_req_t>(
@@ -938,7 +954,9 @@ int nccl_ofi_rdma_gin_put_comm::iputSignal(uint64_t srcOff, nccl_ofi_gin_symm_mr
 		req->reqs_pending[MAX_NUM_RAILS] = true;
 	}
 
-	update_pin(defer, rail_id);
+	if (!gin_ep.get_is_cxi()) {
+		update_pin(defer, rail_id);
+	}
 
 	rank_comm.tx_head = gin_cursor_inc(rank_comm.tx_head);
 

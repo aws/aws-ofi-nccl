@@ -386,7 +386,7 @@ public:
 	int handle_cq_entry(struct fi_cq_entry *cq_entry_base, fi_addr_t src_addr,
 			    uint16_t rail_id) override;
 
-private:
+protected:
 	struct fid_ep *ep;
 	void *src;
 	size_t size;
@@ -408,6 +408,13 @@ public:
 	   (e.g. recv_req_t), so we keep it here. */
 	void *comm;
 	bool *pending_flag;
+};
+
+class nccl_ofi_gin_writedata_req final : public nccl_net_ofi_gin_write_req_t {
+public:
+	using nccl_net_ofi_gin_write_req_t::nccl_net_ofi_gin_write_req_t;
+
+	int post() override;
 };
 
 /**
@@ -500,6 +507,7 @@ private:
 	nccl_ofi_rdma_gin_iputsignal_req iputsignal_req;
 	nccl_net_ofi_gin_iputsignal_recv_req iputsignal_recv_req;
 	nccl_net_ofi_gin_write_req_t write_req;
+	nccl_ofi_gin_writedata_req writedata_req;
 	nccl_net_ofi_gin_read_req_t read_req;
 	nccl_net_ofi_gin_metadata_send_req_t metadata_send_req;
 	nccl_ofi_gin_iget_req iget_req;

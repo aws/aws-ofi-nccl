@@ -52,7 +52,19 @@ nccl_ofi_gin_resources_registry &gin_resources_registry()
 }
 static inline struct fi_info *get_gin_info(struct fi_info *info);
 
-nccl_ofi_rdma_gin_ep_t::nccl_ofi_rdma_gin_ep_t(nccl_net_ofi_domain_t &domain_arg) : domain(domain_arg)
+template <typename T>
+static nccl_net_ofi_gin_write_req_t *allocate_write_req(
+	nccl_ofi_gin_resources &resources, struct fid_ep *ep, void *src, size_t size,
+	void *desc, uint64_t imm_data, fi_addr_t remote_addr, uint64_t dest, uint64_t key,
+	void *comm, uint64_t flags)
+{
+	return resources.get_req_from_pool<T>(
+		ep, src, size, desc, imm_data, remote_addr, dest, key, comm, flags);
+}
+
+nccl_ofi_rdma_gin_ep_t::nccl_ofi_rdma_gin_ep_t(nccl_net_ofi_domain_t &domain_arg)
+	: make_write_req(nullptr),
+	  domain(domain_arg)
 {
 	/*
 	 * Determine once, at construction, whether this provider negotiated
@@ -62,6 +74,10 @@ nccl_ofi_rdma_gin_ep_t::nccl_ofi_rdma_gin_ep_t(nccl_net_ofi_domain_t &domain_arg
 	 * differs by provider.
 	 */
 	ofi_info_ptr gin_info(get_gin_info(domain.get_device()->get_ofi_info(0)));
+	const char *prov_name = gin_info->fabric_attr->prov_name;
+	is_cxi = prov_name && (strcmp(prov_name, "cxi") == 0);
+	make_write_req = is_cxi ? allocate_write_req<nccl_ofi_gin_writedata_req>
+				: allocate_write_req<nccl_net_ofi_gin_write_req_t>;
 	if (gin_info->mode & FI_RX_CQ_DATA) {
 		process_completions_impl =
 			&nccl_ofi_rdma_gin_ep_t::gin_process_completions_posted_recv;

@@ -39,6 +39,9 @@ endif
 
 base_sources = unit_test.cpp
 
+if HAVE_CUDA
+  noinst_PROGRAMS += gin_write_req
+endif
 
 if !ENABLE_NEURON
   noinst_PROGRAMS += gdrcopy
@@ -71,6 +74,7 @@ platform_manager_SOURCES = $(base_sources) platform_manager.cpp
 spinlock_SOURCES = $(base_sources) spinlock.cpp
 spsc_ring_SOURCES = $(base_sources) spsc_ring.cpp
 mpsc_ring_SOURCES = $(base_sources) mpsc_ring.cpp
+gin_write_req_SOURCES = $(base_sources) gin_write_req.cpp
 
 TESTS = $(noinst_PROGRAMS)
 endif

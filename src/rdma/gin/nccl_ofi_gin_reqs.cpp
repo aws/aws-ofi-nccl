@@ -273,6 +273,20 @@ int nccl_net_ofi_gin_write_req_t::post()
 	return rc;
 }
 
+int nccl_ofi_gin_writedata_req::post()
+{
+	/* CXI requires fi_writedata (FI_CXI_ENABLE_WRITEDATA=1), rather than
+	 * FI_REMOTE_CQ_DATA in fi_writemsg flags. Leave endpoint defaults intact. */
+	ssize_t rc = fi_writedata(ep, src, size, desc, imm_data, remote_addr, dest, key,
+				  &ctx.ofi_ctx);
+
+	if (OFI_UNLIKELY(rc != 0 && rc != -FI_EAGAIN)) {
+		NCCL_OFI_WARN("Failed call to fi_writedata; RC: %zd", rc);
+	}
+
+	return rc;
+}
+
 int nccl_net_ofi_gin_write_req_t::handle_cq_entry(struct fi_cq_entry * /*cq_entry_base*/,
 						   fi_addr_t /*src_addr*/, uint16_t rail_id)
 {
