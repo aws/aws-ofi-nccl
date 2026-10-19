@@ -566,7 +566,7 @@ public:
 	 * @param src_addr: source address of the ACK sender
 	 * @param rail_id: rail on which the ACK was received
 	 */
-	int handle_ack_completion(const gin_ack_msg_t *ack_msg, fi_addr_t src_addr,
+	int handle_ack_completion(const gin_ack_msg *ack_msg, fi_addr_t src_addr,
 				  uint16_t rail_id);
 
 private:
@@ -663,7 +663,7 @@ private:
 	 * @param peer_rank rank to send the acknowledgement to
 	 * @param ack_msg prepared ACK payload
 	 */
-	int send_ack(uint32_t peer_rank, const gin_ack_msg_t &ack_msg)
+	int send_ack(uint32_t peer_rank, const gin_ack_msg &ack_msg)
 		REQUIRES(get_ep_lock());
 
 	/* Update the pinned-rail state after an op posted on `rail_id`:

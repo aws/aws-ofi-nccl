@@ -49,6 +49,7 @@ struct nccl_ofi_gin_ep_rail_t {
 	nccl_ofi_gin_ep_rail_t(uint16_t rail_id_,
 			       nccl_net_ofi_domain_t &domain,
 			       size_t configured_rx_cq_size,
+			       bool posted_recv, bool rank_in_cq_data,
 			       ofi_info_ptr &&cached_gin_info);
 
 	~nccl_ofi_gin_ep_rail_t() = default;
@@ -79,7 +80,9 @@ public:
 	nccl_ofi_rdma_gin_ep_t(nccl_net_ofi_domain_t &domain_arg,
 		       uint32_t cq_sizing_nranks_arg);
 
-	/* Routes remote writes without a posted receive to their communicator. */
+	/**
+	 * Handler for remote-write CQ entries that carry no op_context.
+	 */
 	std::function<int(struct fi_cq_data_entry *, fi_addr_t, uint16_t)> remote_write_cb;
 
 	nccl_ofi_rdma_gin_ep_t(const nccl_ofi_rdma_gin_ep_t &) = delete;
@@ -163,11 +166,14 @@ public:
 		nccl_ofi_gin_resources &, struct fid_ep *, void *, size_t, void *, uint64_t,
 		fi_addr_t, uint64_t, uint64_t, void *, uint64_t);
 	write_req_factory make_write_req;
-	bool get_is_cxi() const { return is_cxi; }
+
 	bool get_uses_posted_recv_flow() const
 	{
 		return uses_posted_recv_flow;
 	}
+
+	bool get_rank_in_cq_data() const { return rank_in_cq_data; }
+	bool get_is_cxi() const { return is_cxi; }
 
 	std::unique_ptr<gin_flow_policy> make_flow_policy(nccl_ofi_gin_resources &resources,
 					      uint32_t nranks) const;
@@ -192,6 +198,7 @@ private:
 	size_t cq_process_max_iter;
 	size_t rx_cq_reserve_margin;
 	bool uses_posted_recv_flow = false;
+	bool rank_in_cq_data = false;
 	bool is_cxi = false;
 
 	/* Requested fi_cq_attr.size for every rail's CQ, fixed at EP creation.
@@ -383,6 +390,14 @@ public:
 		}
 
 		return *gin_comms[comm_id];
+	}
+
+	nccl_ofi_rdma_gin_put_comm *find_comm(uint16_t comm_id) const
+	{
+		if (OFI_UNLIKELY(comm_id >= NCCL_GIN_MAX_COMMS)) {
+			return nullptr;
+		}
+		return gin_comms[comm_id];
 	}
 
 	/**

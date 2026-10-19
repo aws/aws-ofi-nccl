@@ -43,6 +43,69 @@ int main(int argc, char *argv[])
 		return 1;
 	}
 
+	/* Source ranks are carried in endpoint-MR wire/CQ data. Validate the
+	 * full value before narrowing it to uint32_t or using it as an index. */
+	const struct {
+		uint64_t peer_rank;
+		uint32_t nranks;
+		bool expected;
+	} peer_rank_cases[] = {
+		{0, 1, true},
+		{3, 4, true},
+		{4, 4, false},
+		{UINT32_MAX, 4, false},
+		{UINT64_MAX, 4, false},
+		{0, 0, false},
+	};
+	for (const auto &tc : peer_rank_cases) {
+		if (gin_peer_rank_is_valid(tc.peer_rank, tc.nranks) != tc.expected) {
+			printf("Peer-rank bounds check failed: rank=%llu nranks=%u\n",
+			       static_cast<unsigned long long>(tc.peer_rank), tc.nranks);
+			return 1;
+		}
+	}
+	const uint64_t max_wire_ranks = 1ULL << GIN_MSG_SRC_RANK_BITS;
+	if (!gin_rank_count_is_valid(max_wire_ranks) ||
+	    gin_rank_count_is_valid(max_wire_ranks + 1) ||
+	    gin_rank_count_is_valid(0) ||
+	    !gin_rank_fits_cq_data(sizeof(uint64_t)) ||
+	    gin_rank_fits_cq_data(sizeof(uint32_t))) {
+		printf("GIN rank or CQ data-width requirement failed\n");
+		return 1;
+	}
+
+	/* MR addressing/binding and completion mode are independent. */
+	for (uint64_t mr : {uint64_t{0}, uint64_t{FI_MR_ENDPOINT},
+			    uint64_t{FI_MR_VIRT_ADDR}, uint64_t{FI_MR_ENDPOINT | FI_MR_VIRT_ADDR}}) {
+		for (uint64_t mode : {uint64_t{0}, uint64_t{FI_RX_CQ_DATA}}) {
+			for (size_t width : {sizeof(uint32_t), sizeof(uint64_t)}) {
+				if (!gin_mr_contracts_match(mr, mr) ||
+				    gin_mr_contracts_match(mr, mr ^ FI_MR_ENDPOINT) ||
+				    gin_mr_contracts_match(mr, mr ^ FI_MR_VIRT_ADDR) ||
+				    !gin_completion_contracts_match(
+					    mode, width, !!(mode & FI_RX_CQ_DATA),
+					    width == sizeof(uint64_t)) ||
+				    gin_completion_contracts_match(
+					    mode, width, !(mode & FI_RX_CQ_DATA),
+					    width == sizeof(uint64_t)) ||
+				    gin_completion_contracts_match(
+					    mode, width, !!(mode & FI_RX_CQ_DATA),
+					    width != sizeof(uint64_t))) {
+					printf("Mixed GIN mode compatibility check failed\n");
+					return 1;
+				}
+			}
+		}
+	}
+	const std::vector<uint32_t> source_ranks = {2, UINT32_MAX, 0};
+	if (gin_rank_from_source(0, source_ranks) != 2 ||
+	    gin_rank_from_source(1, source_ranks) != UINT32_MAX ||
+	    gin_rank_from_source(FI_ADDR_NOTAVAIL, source_ranks) != UINT32_MAX ||
+	    gin_rank_from_source(FI_ADDR_UNSPEC, source_ranks) != UINT32_MAX) {
+		printf("GIN source address lookup failed\n");
+		return 1;
+	}
+
 	/* If we start requesting ACKs at threshold and then request another one
 	 * every interval ops, threshold + interval + the one-op escape hatch must
 	 * still fit under the refresh window. Small windows clamp threshold to 1. */

@@ -57,7 +57,7 @@ int gin_flow_writedata_routed::prepare_tx(
 
 void gin_flow_writedata_routed::prepare_ack(
 	const nccl_ofi_gin_peer_rank_info &peer,
-	uint32_t rx_consumed, gin_ack_msg_t &ack)
+	uint32_t rx_consumed, gin_ack_msg &ack)
 {
 	peer.fill_ack_header(rx_consumed, ack);
 	ack.granted_window = std::min(
@@ -66,7 +66,7 @@ void gin_flow_writedata_routed::prepare_ack(
 }
 
 void gin_flow_writedata_routed::process_ack(nccl_ofi_gin_peer_rank_info &peer,
-					    const gin_ack_msg_t &ack,
+					    const gin_ack_msg &ack,
 					    bool is_newest_ack)
 {
 	peer.apply_granted_window(std::min<uint32_t>(static_cast<uint32_t>(ack.granted_window),

@@ -83,6 +83,9 @@ nccl_ofi_rdma_gin_ep_t::nccl_ofi_rdma_gin_ep_t(nccl_net_ofi_domain_t &domain_arg
 	 */
 	ofi_info_ptr gin_info(get_gin_info(domain.get_device()->get_ofi_info(0)));
 	uses_posted_recv_flow = gin_info->mode & FI_RX_CQ_DATA;
+	rank_in_cq_data = gin_rank_fits_cq_data(
+		std::min(gin_info->domain_attr->cq_data_size,
+			 domain.get_device()->get_ofi_info(0)->domain_attr->cq_data_size));
 	const char *prov_name = gin_info->fabric_attr->prov_name;
 	is_cxi = prov_name && (strcmp(prov_name, "cxi") == 0);
 	make_write_req = is_cxi ? allocate_write_req<nccl_ofi_gin_writedata_req>
@@ -129,9 +132,11 @@ nccl_ofi_rdma_gin_ep_t::nccl_ofi_rdma_gin_ep_t(nccl_net_ofi_domain_t &domain_arg
 	 * rails 1..N-1 need their own get_gin_info() call. This turns what
 	 * was an N+1 fi_getinfo() call sequence into N.
 	 */
-	rails.emplace_back(uint16_t{0}, domain, requested_rx_cq_size, std::move(gin_info));
+	rails.emplace_back(uint16_t{0}, domain, requested_rx_cq_size,
+			   uses_posted_recv_flow, rank_in_cq_data, std::move(gin_info));
 	for (uint16_t r = 1; r < this->num_rails; r++) {
-		rails.emplace_back(r, domain, requested_rx_cq_size, ofi_info_ptr(nullptr));
+		rails.emplace_back(r, domain, requested_rx_cq_size,
+				   uses_posted_recv_flow, rank_in_cq_data, ofi_info_ptr(nullptr));
 	}
 	if (cq_was_auto_sized) {
 		NCCL_OFI_INFO(
@@ -197,21 +202,21 @@ int nccl_ofi_rdma_gin_ep_t::gin_process_completions_writedata_routed(
 	int ret = 0;
 
 	for (uint64_t comp_idx = 0; comp_idx < num_cqes; comp_idx++) {
-		if (cq_entry[comp_idx].flags & FI_REMOTE_WRITE) {
-			/* Target-side writedata completions are keyed by the bound MR,
-			 * not by a posted fi_recv() context, so route them here by
-			 * completion flags + immediate data before touching op_context. */
-			if (OFI_UNLIKELY(!remote_write_cb)) {
-				NCCL_OFI_WARN("GIN remote-write completion handler not initialized");
-				return -EINVAL;
-			}
+		void *op_ctx = cq_entry[comp_idx].op_context;
+
+		if (op_ctx == NULL && remote_write_cb &&
+		    (cq_entry[comp_idx].flags & FI_REMOTE_WRITE)) {
 			ret = remote_write_cb(&cq_entry[comp_idx], src_addrs[comp_idx], rail_id);
-			if (ret != 0) {
-				NCCL_OFI_WARN("GIN remote-write completion handling failed: %d",
-					      ret);
+			if (OFI_UNLIKELY(ret != 0)) {
+				NCCL_OFI_WARN("Remote write completion failed: %d", ret);
 				return ret;
 			}
 			continue;
+		}
+
+		if (OFI_UNLIKELY(op_ctx == NULL)) {
+			NCCL_OFI_WARN("Invalid request context provided");
+			return -EINVAL;
 		}
 
 		ret = dispatch_via_op_context(&cq_entry[comp_idx], src_addrs[comp_idx], rail_id);
@@ -492,9 +497,6 @@ int nccl_ofi_rdma_gin_ep_t::freelist_deregmr_fn(void *handle)
 	return 0;
 }
 
-/**
- * Much of this taken from the same function in RDMA transport
- */
 static inline void get_gin_hints(struct fi_info &hints, struct fi_info *ref_info)
 {
 	hints.caps = 0;
@@ -502,18 +504,21 @@ static inline void get_gin_hints(struct fi_info &hints, struct fi_info *ref_info
 	/* Primary Capabilities */
 	hints.caps = FI_MSG | FI_RMA | FI_HMEM;
 
-	/* Secondary Capabilities. GIN requires FI_SOURCE for `fi_cq_readfrom`. */
+	/* Prefer source addresses for providers with only 32 bits of CQ data. */
 	hints.caps |= FI_LOCAL_COMM | FI_REMOTE_COMM | FI_SOURCE;
 
-	/* Mode. GIN sets `FI_RX_CQ_DATA` as an indirect way to disable unsolicited write */
+	/* Mode bits advertise application support; the result states requirements. */
 	hints.mode = FI_CONTEXT | FI_CONTEXT2 | FI_RX_CQ_DATA;
 
 	hints.ep_attr->type = FI_EP_RDM;
 
-	hints.domain_attr->mr_mode =
-		FI_MR_LOCAL | FI_MR_HMEM | FI_MR_VIRT_ADDR | FI_MR_ALLOCATED |
-		FI_MR_PROV_KEY | FI_MR_ENDPOINT;
-	hints.domain_attr->mr_key_size = (size_t)ofi_nccl_mr_key_size();
+	hints.domain_attr->mr_mode = FI_MR_LOCAL | FI_MR_HMEM | FI_MR_VIRT_ADDR |
+				     FI_MR_ALLOCATED | FI_MR_PROV_KEY | FI_MR_ENDPOINT;
+	if (ref_info->domain_attr->mr_mode & FI_MR_PROV_KEY) {
+		hints.domain_attr->mr_key_size = ref_info->domain_attr->mr_key_size;
+	} else {
+		hints.domain_attr->mr_key_size = (size_t)ofi_nccl_mr_key_size();
+	}
 	hints.domain_attr->threading = FI_THREAD_COMPLETION;
 
 	hints.domain_attr->control_progress =
@@ -521,14 +526,14 @@ static inline void get_gin_hints(struct fi_info &hints, struct fi_info *ref_info
 	hints.domain_attr->data_progress =
 		nccl_ofi_translate_progress_enum(ofi_nccl_progress_model.get());
 
-	/* The GIN transport requires fi_writedata support with 32 bits
-	   (4 bytes) of immediate data */
-	hints.domain_attr->cq_data_size = 4;
+	hints.domain_attr->cq_data_size = gin_rank_fits_cq_data(ref_info->domain_attr->cq_data_size)
+		? sizeof(uint64_t) : sizeof(uint32_t);
 
 	/* Copy domain and fabric names from previously opened net transport.
 	   Note the domain and fabric names are required to obtain exactly one result. */
 	hints.domain_attr->name = strdup(ref_info->domain_attr->name);
 	hints.fabric_attr->name = strdup(ref_info->fabric_attr->name);
+	hints.fabric_attr->prov_name = strdup(ref_info->fabric_attr->prov_name);
 }
 
 static inline struct fi_info *get_gin_info(struct fi_info *info)
@@ -556,6 +561,12 @@ static inline struct fi_info *get_gin_info(struct fi_info *info)
 
 	struct fi_info *raw_results = nullptr;
 	int ret = fi_getinfo(api_version, nullptr, nullptr, 0ULL, gin_hints.get(), &raw_results);
+	if (ret == -FI_ENODATA) {
+		/* A wide CQ can carry the sender rank without FI_SOURCE. */
+		gin_hints->caps &= ~FI_SOURCE;
+		gin_hints->domain_attr->cq_data_size = sizeof(uint64_t);
+		ret = fi_getinfo(api_version, nullptr, nullptr, 0ULL, gin_hints.get(), &raw_results);
+	}
 	if (ret != 0) {
 		throw std::runtime_error(
 			"fi_getinfo for GIN failed: " +
@@ -571,8 +582,15 @@ static inline struct fi_info *get_gin_info(struct fi_info *info)
 		throw std::runtime_error("No providers available for GIN");
 	} else if (results->next != nullptr) {
 		throw std::runtime_error("Unexpectedly got more than one GIN provider");
-	} else if (results->domain_attr->cq_data_size < 4) {
-		throw std::runtime_error("Provider does not support cq_data_size of 4");
+	} else if (results->domain_attr->cq_data_size < gin_hints->domain_attr->cq_data_size) {
+		throw std::runtime_error("Provider CQ data is narrower than the GIN wire format");
+	}
+
+	/* GIN endpoints use the already-open NET domain and its MR contract. */
+	if (!gin_mr_contracts_match(info->domain_attr->mr_mode, results->domain_attr->mr_mode) ||
+	    !!(info->domain_attr->mr_mode & FI_MR_ENDPOINT) != endpoint_mr ||
+	    !!(info->domain_attr->mr_mode & FI_MR_VIRT_ADDR) != virt_addr_mr) {
+		throw std::runtime_error("GIN and NET domain MR contracts differ");
 	}
 
 	return results.release();
@@ -580,6 +598,7 @@ static inline struct fi_info *get_gin_info(struct fi_info *info)
 
 nccl_ofi_gin_ep_rail_t::nccl_ofi_gin_ep_rail_t(uint16_t rail_id_, nccl_net_ofi_domain_t &domain,
 			      size_t configured_rx_cq_size,
+			      bool posted_recv, bool rank_in_cq_data,
 			      ofi_info_ptr &&cached_gin_info)
     : rail_id(rail_id_)
 {
@@ -617,6 +636,23 @@ nccl_ofi_gin_ep_rail_t::nccl_ofi_gin_ep_rail_t(uint16_t rail_id_, nccl_net_ofi_d
 		cached_gin_info ? std::move(cached_gin_info)
 				: ofi_info_ptr(get_gin_info(
 				domain.get_device()->get_ofi_info(rail_id))));
+	const char *rail_provider = gin_info->fabric_attr->prov_name;
+	const char *domain_provider =
+		domain.get_device()->get_ofi_info(rail_id)->fabric_attr->prov_name;
+	if (!rail_provider || !domain_provider || strcmp(rail_provider, domain_provider) != 0 ||
+	    strcmp(rail_provider, domain.get_device()->get_ofi_info(0)->fabric_attr->prov_name) != 0) {
+		throw std::runtime_error("GIN rails have incompatible providers");
+	}
+	const size_t cq_data_size = std::min(
+		gin_info->domain_attr->cq_data_size,
+		domain.get_device()->get_ofi_info(rail_id)->domain_attr->cq_data_size);
+	if (!gin_completion_contracts_match(gin_info->mode, cq_data_size,
+					    posted_recv, rank_in_cq_data)) {
+		throw std::runtime_error("GIN rails have incompatible completion contracts");
+	}
+	if (!rank_in_cq_data && !(gin_info->caps & FI_SOURCE)) {
+		throw std::runtime_error("GIN needs FI_SOURCE when CQ data cannot carry a rank");
+	}
 
 	/* Create ep */
 	auto ep_result = nccl_ofi_ofiutils_ep_create(gin_info.get(), ofi_domain, av, this->rail_cq);
@@ -686,7 +722,7 @@ nccl_ofi_gin_resources::nccl_ofi_gin_resources(const std::shared_ptr<nccl_net_of
 	this->rx_buff_fl.reset(rx_buff_fl_tmp);
 
 	/* Create freelist for ACK send buffers */
-	this->ack_send_fl.reset(new nccl_ofi_freelist(sizeof(gin_ack_msg_t), 64, 64, 0, nullptr,
+	this->ack_send_fl.reset(new nccl_ofi_freelist(sizeof(gin_ack_msg), 64, 64, 0, nullptr,
 						      nullptr, gin_ep.freelist_regmr_fn,
 						      gin_ep.freelist_deregmr_fn, &gin_ep, 1,
 						      "GIN ACK Send", true));
@@ -704,11 +740,24 @@ nccl_ofi_gin_resources::nccl_ofi_gin_resources(const std::shared_ptr<nccl_net_of
 	this->req_fl.reset(req_fl_tmp);
 
 	init_flush_buffers(num_rails);
-	gin_ep.remote_write_cb = [this](struct fi_cq_data_entry *entry, fi_addr_t src,
-					uint16_t rail) {
-		auto &comm = get_comm(GIN_IMM_GET_COMM_ID(entry->data));
-		return comm.handle_signal_write_completion(entry, src, rail);
-	};
+
+	if (!gin_ep.get_uses_posted_recv_flow()) {
+		/* Runs from process_cq(), whose callers hold ep_lock. TSA cannot
+		 * check that here: std::function erases the REQUIRES annotation,
+		 * and the comm comes from a runtime gin_comms lookup, so the lock
+		 * expression cannot be matched syntactically (see also
+		 * nccl_net_ofi_gin_recv_req_t::handle_cq_entry()). */
+		gin_ep.remote_write_cb = [this](struct fi_cq_data_entry *e, fi_addr_t src,
+						uint16_t rail) NO_THREAD_SAFETY_ANALYSIS {
+			auto *gin_comm = find_comm(GIN_IMM_GET_COMM_ID(e->data));
+			if (OFI_UNLIKELY(gin_comm == nullptr)) {
+				NCCL_OFI_WARN("Dropping GIN remote-write completion "
+					      "for stale comm id");
+				return 0;
+			}
+			return gin_comm->handle_signal_write_completion(e, src, rail);
+		};
+	}
 }
 
 uint32_t nccl_ofi_gin_resources::get_shared_cq_window_limit(uint32_t nranks) const
