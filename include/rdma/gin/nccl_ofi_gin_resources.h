@@ -9,6 +9,7 @@
 
 #include <array>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <stdexcept>
 #include <vector>
@@ -31,7 +32,20 @@ static inline void freelist_deleter(nccl_ofi_freelist *fl)
  * A rail of the GIN endpoint
  */
 struct nccl_ofi_gin_ep_rail_t {
-	nccl_ofi_gin_ep_rail_t(uint16_t rail_id_, nccl_net_ofi_domain_t &domain);
+	/**
+	 * @param cached_gin_info: Optional pre-fetched GIN-negotiated fi_info,
+	 *   as returned by get_gin_info(). Pass non-null only when the caller
+	 *   already called get_gin_info() for this exact rail's device (e.g.
+	 *   rail 0, whose result the EP constructor also needs to inspect the
+	 *   negotiated mode bit) so we avoid a second redundant fi_getinfo()
+	 *   call. If null, this rail calls get_gin_info() itself. Passed by
+	 *   rvalue-ref unique_ptr (rather than a raw owning pointer) so
+	 *   ownership transfer is exception-safe: this constructor can throw
+	 *   before it gets a chance to wrap the pointer (e.g. CQ/AV creation
+	 *   failure) without leaking the provider fi_info list.
+	 */
+	nccl_ofi_gin_ep_rail_t(uint16_t rail_id_, nccl_net_ofi_domain_t &domain,
+			      ofi_info_ptr &&cached_gin_info = ofi_info_ptr(nullptr));
 
 	~nccl_ofi_gin_ep_rail_t() = default;
 	nccl_ofi_gin_ep_rail_t(nccl_ofi_gin_ep_rail_t &&other) = default;
@@ -59,6 +73,9 @@ public:
 	 * @param domain_arg: Domain object from net transport
 	 */
 	nccl_ofi_rdma_gin_ep_t(nccl_net_ofi_domain_t &domain_arg);
+
+	/* Routes remote writes without a posted receive to their communicator. */
+	std::function<int(struct fi_cq_data_entry *, fi_addr_t, uint16_t)> remote_write_cb;
 
 	nccl_ofi_rdma_gin_ep_t(const nccl_ofi_rdma_gin_ep_t &) = delete;
 	nccl_ofi_rdma_gin_ep_t &operator=(const nccl_ofi_rdma_gin_ep_t &) = delete;
@@ -139,12 +156,52 @@ private:
 
 	/* Cached from param at construction; avoids mutex in CQ loop */
 	size_t cq_process_max_iter;
+
+	using process_completions_fn = int (nccl_ofi_rdma_gin_ep_t::*)(
+		struct fi_cq_data_entry *cq_entry, fi_addr_t *src_addrs, uint64_t num_cqes,
+		uint16_t rail_id);
+
+	/*
+	 * FI_REMOTE_WRITE completion handling diverges by provider:
+	 *  - Providers that do not request FI_RX_CQ_DATA (e.g. CXI) report
+	 *    target-side fi_writedata completions against the bound MR, not a
+	 *    posted fi_recv() context, so they must be classified by
+	 *    completion flags/immediate data and routed before op_context is
+	 *    ever touched.
+	 *  - Providers that request FI_RX_CQ_DATA (e.g. EFA) always deliver
+	 *    writedata completions against a posted-recv op_context.
+	 * process_completions_impl is selected once at construction from the
+	 * negotiated mode bit, so the CQ loop never has to branch on
+	 * cq_entry->flags per completion. CQ error entries are handled in a
+	 * single common path (see gin_process_cq_rail()) since the volume of
+	 * error completions doesn't warrant the same per-completion dispatch
+	 * cost avoidance.
+	 */
+	process_completions_fn process_completions_impl;
+
 	/**
-	 * Handler for list of CQ entries
+	 * Handler for list of CQ entries. Dispatches to the provider-specific
+	 * implementation selected at construction time.
 	 */
 	int gin_process_completions(struct fi_cq_data_entry *cq_entry, fi_addr_t *src_addrs,
-				    uint64_t num_cqes, uint16_t rail_id);
+				    uint64_t num_cqes, uint16_t rail_id)
+	{
+		return (this->*process_completions_impl)(cq_entry, src_addrs, num_cqes, rail_id);
+	}
 
+	/* CXI-like: route FI_REMOTE_WRITE completions directly by flags +
+	 * immediate data before touching op_context. */
+	int gin_process_completions_writedata_routed(struct fi_cq_data_entry *cq_entry,
+						     fi_addr_t *src_addrs, uint64_t num_cqes,
+						     uint16_t rail_id);
+	/* EFA-like: writedata completions always carry a valid posted-recv
+	 * op_context, so every completion dispatches the same way. */
+	int gin_process_completions_posted_recv(struct fi_cq_data_entry *cq_entry,
+						fi_addr_t *src_addrs, uint64_t num_cqes,
+						uint16_t rail_id);
+
+	/* Shared op_context dispatch used by both completion implementations
+	 * above for every completion that isn't routed by MR/immediate data. */
 	int dispatch_via_op_context(struct fi_cq_data_entry *cq_entry, fi_addr_t src_addr,
 				    uint16_t rail_id);
 
@@ -153,7 +210,6 @@ private:
 	 */
 	int gin_process_error_entry(struct fi_cq_err_entry *err_entry, struct fid_cq *cq,
 				    uint16_t rail_id);
-
 	/**
 	 * Process all completions for the given rail
 	 */

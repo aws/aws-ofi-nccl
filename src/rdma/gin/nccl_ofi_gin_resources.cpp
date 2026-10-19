@@ -5,10 +5,12 @@
 #include "config.h"
 
 #include "rdma/gin/nccl_ofi_gin_resources.h"
+#include "rdma/gin/nccl_ofi_gin.h"
 #include "rdma/gin/nccl_ofi_gin_reqs.h"
 #include "rdma/gin/nccl_ofi_gin_gdaki.h"
 
 #include "nccl_ofi_assert.h"
+#include <cinttypes>
 #include <cstdlib>
 #if HAVE_CUDA
 #include "nccl_ofi_cuda.h"
@@ -48,15 +50,39 @@ nccl_ofi_gin_resources_registry &gin_resources_registry()
 	static nccl_ofi_gin_resources_registry registry;
 	return registry;
 }
+static inline struct fi_info *get_gin_info(struct fi_info *info);
 
 nccl_ofi_rdma_gin_ep_t::nccl_ofi_rdma_gin_ep_t(nccl_net_ofi_domain_t &domain_arg) : domain(domain_arg)
 {
+	/*
+	 * Determine once, at construction, whether this provider negotiated
+	 * FI_RX_CQ_DATA (e.g. EFA) or not (e.g. CXI), and select the matching
+	 * CQ completion/error implementations. See the comment on
+	 * process_completions_impl in nccl_ofi_gin_resources.h for why this
+	 * differs by provider.
+	 */
+	ofi_info_ptr gin_info(get_gin_info(domain.get_device()->get_ofi_info(0)));
+	if (gin_info->mode & FI_RX_CQ_DATA) {
+		process_completions_impl =
+			&nccl_ofi_rdma_gin_ep_t::gin_process_completions_posted_recv;
+	} else {
+		process_completions_impl =
+			&nccl_ofi_rdma_gin_ep_t::gin_process_completions_writedata_routed;
+	}
+
 	this->num_rails = domain.get_ofi_num_rails();
 	this->cq_process_max_iter = ofi_nccl_gin_cq_process_max_iter();
+	assert_always(this->num_rails > 0);
 	rails.reserve(this->num_rails);
 
-	// Create rails
-	for (uint16_t r = 0; r < this->num_rails; r++) {
+	/*
+	 * Create rails. Rail 0 reuses the fi_info fetched above (this is the
+	 * same fi_getinfo() result rail 0 would otherwise re-derive), so only
+	 * rails 1..N-1 need their own get_gin_info() call. This turns what
+	 * was an N+1 fi_getinfo() call sequence into N.
+	 */
+	rails.emplace_back(uint16_t{0}, domain, std::move(gin_info));
+	for (uint16_t r = 1; r < this->num_rails; r++) {
 		rails.emplace_back(r, domain);
 	}
 	this->scheduler = new nccl_net_ofi_threshold_scheduler(this->num_rails);
@@ -94,13 +120,49 @@ int nccl_ofi_rdma_gin_ep_t::dispatch_via_op_context(struct fi_cq_data_entry *cq_
 	return 0;
 }
 
-int nccl_ofi_rdma_gin_ep_t::gin_process_completions(struct fi_cq_data_entry *cq_entry,
-					       fi_addr_t *src_addrs, uint64_t num_cqes,
-					       uint16_t rail_id)
+int nccl_ofi_rdma_gin_ep_t::gin_process_completions_writedata_routed(
+	struct fi_cq_data_entry *cq_entry, fi_addr_t *src_addrs,
+	uint64_t num_cqes, uint16_t rail_id)
 {
 	int ret = 0;
 
 	for (uint64_t comp_idx = 0; comp_idx < num_cqes; comp_idx++) {
+		if (cq_entry[comp_idx].flags & FI_REMOTE_WRITE) {
+			/* Target-side writedata completions are keyed by the bound MR,
+			 * not by a posted fi_recv() context, so route them here by
+			 * completion flags + immediate data before touching op_context. */
+			if (OFI_UNLIKELY(!remote_write_cb)) {
+				NCCL_OFI_WARN("GIN remote-write completion handler not initialized");
+				return -EINVAL;
+			}
+			ret = remote_write_cb(&cq_entry[comp_idx], src_addrs[comp_idx], rail_id);
+			if (ret != 0) {
+				NCCL_OFI_WARN("GIN remote-write completion handling failed: %d",
+					      ret);
+				return ret;
+			}
+			continue;
+		}
+
+		ret = dispatch_via_op_context(&cq_entry[comp_idx], src_addrs[comp_idx], rail_id);
+		if (ret != 0) {
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+int nccl_ofi_rdma_gin_ep_t::gin_process_completions_posted_recv(
+	struct fi_cq_data_entry *cq_entry, fi_addr_t *src_addrs,
+	uint64_t num_cqes, uint16_t rail_id)
+{
+	int ret = 0;
+
+	for (uint64_t comp_idx = 0; comp_idx < num_cqes; comp_idx++) {
+		/* FI_RX_CQ_DATA guarantees writedata completions are always
+		 * delivered against a posted fi_recv(); handle_cq_entry() on that
+		 * request classifies FI_REMOTE_WRITE itself. */
 		ret = dispatch_via_op_context(&cq_entry[comp_idx], src_addrs[comp_idx], rail_id);
 		if (ret != 0) {
 			return ret;
@@ -119,9 +181,8 @@ int nccl_ofi_rdma_gin_ep_t::gin_process_error_entry(struct fi_cq_err_entry *err_
 		return -EINVAL;
 	}
 
-	nccl_net_ofi_gin_context *ctx =
-		cpp_container_of(static_cast<struct fi_context2 *>(op_ctx),
-				 &nccl_net_ofi_gin_context::ofi_ctx);
+	nccl_net_ofi_gin_context *ctx = cpp_container_of(static_cast<struct fi_context2 *>(op_ctx),
+							 &nccl_net_ofi_gin_context::ofi_ctx);
 
 	return ctx->handle_error_entry(cq, err_entry,
 					 rail_id);
@@ -170,6 +231,23 @@ int nccl_ofi_rdma_gin_ep_t::gin_process_cq_rail(uint16_t rail_id)
 				goto exit;
 			}
 
+			if (OFI_UNLIKELY((err_entry.flags & FI_REMOTE_WRITE) &&
+					err_entry.op_context == nullptr)) {
+				/* Target-side writedata errors are keyed by the bound MR,
+				 * not by a posted fi_recv() context (providers without
+				 * FI_RX_CQ_DATA); providers with FI_RX_CQ_DATA always
+				 * deliver a valid op_context, so this never fires there. */
+				NCCL_OFI_WARN("GIN remote-write CQ error on rail %hu. data=%" PRIu64
+					      " err=%d prov_errno=%d (%s)",
+					      rail_id, err_entry.data, err_entry.err, err_entry.prov_errno,
+					      fi_cq_strerror(rail_cq, err_entry.prov_errno,
+							     err_entry.err_data, NULL, 0));
+				ret = -(err_entry.err);
+				goto exit;
+			}
+
+			/* Every other completion (sends, acks, metadata, flush reads, ...)
+			 * always carries a valid op_context, independent of FI_RX_CQ_DATA. */
 			ret = gin_process_error_entry(&err_entry, rail_cq, rail_id);
 			if (ret != 0) {
 				goto exit;
@@ -430,7 +508,8 @@ static inline struct fi_info *get_gin_info(struct fi_info *info)
 	return results.release();
 }
 
-nccl_ofi_gin_ep_rail_t::nccl_ofi_gin_ep_rail_t(uint16_t rail_id_, nccl_net_ofi_domain_t &domain)
+nccl_ofi_gin_ep_rail_t::nccl_ofi_gin_ep_rail_t(uint16_t rail_id_, nccl_net_ofi_domain_t &domain,
+					      ofi_info_ptr &&cached_gin_info)
     : rail_id(rail_id_)
 {
 	ofi_domain_ptr &ofi_domain = domain.get_ofi_domain(rail_id);
@@ -456,8 +535,17 @@ nccl_ofi_gin_ep_rail_t::nccl_ofi_gin_ep_rail_t(uint16_t rail_id_, nccl_net_ofi_d
 
 	av = std::move(av_result.resource);
 
-	struct fi_info *info = domain.get_device()->get_ofi_info(rail_id);
-	ofi_info_ptr gin_info(get_gin_info(info));
+	/* Reuse the caller-provided fi_info (already GIN-negotiated for this
+	 * rail's device) when available, avoiding a redundant fi_getinfo()
+	 * call; otherwise fetch it ourselves. Ownership is only taken here
+	 * (via std::move), after CQ/AV creation above have already succeeded,
+	 * so if either of those throws, the still-owning caller-side unique_ptr
+	 * cleans up the fi_info list during stack unwinding instead of leaking
+	 * it. */
+	ofi_info_ptr gin_info(
+		cached_gin_info ? std::move(cached_gin_info)
+				: ofi_info_ptr(get_gin_info(
+				domain.get_device()->get_ofi_info(rail_id))));
 
 	/* Create ep */
 	auto ep_result = nccl_ofi_ofiutils_ep_create(gin_info.get(), ofi_domain, av, this->rail_cq);
@@ -545,6 +633,11 @@ nccl_ofi_gin_resources::nccl_ofi_gin_resources(const std::shared_ptr<nccl_net_of
 	this->req_fl.reset(req_fl_tmp);
 
 	init_flush_buffers(num_rails);
+	gin_ep.remote_write_cb = [this](struct fi_cq_data_entry *entry, fi_addr_t src,
+					uint16_t rail) {
+		auto &comm = get_comm(GIN_IMM_GET_COMM_ID(entry->data));
+		return comm.handle_signal_write_completion(entry, src, rail);
+	};
 }
 
 void nccl_ofi_gin_resources::init_flush_buffers(uint16_t num_rails)
