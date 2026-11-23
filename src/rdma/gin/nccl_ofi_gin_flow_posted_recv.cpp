@@ -50,9 +50,11 @@ void gin_flow_posted_recv::prepare_ack(
 	peer.fill_ack_header(rx_consumed, ack);
 }
 
-void gin_flow_posted_recv::process_ack(
-	nccl_ofi_gin_peer_rank_info &peer, const gin_ack_msg_t &ack)
+void gin_flow_posted_recv::process_ack(nccl_ofi_gin_peer_rank_info &peer,
+				       const gin_ack_msg_t &ack,
+				       bool is_newest_ack)
 {
+	(void)is_newest_ack;
 	if (peer.has_pending_ack_request &&
 	    gin_cursor_delta(ack.rx_consumed, peer.last_ack_requested_seq) <=
 		    GIN_RX_CONSUMED_HALF) {
