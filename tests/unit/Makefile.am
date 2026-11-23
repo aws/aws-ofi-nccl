@@ -45,6 +45,7 @@ base_sources = unit_test.cpp
 
 if HAVE_CUDA
   noinst_PROGRAMS += gin_write_req
+  noinst_PROGRAMS += gin_flow_policy
 endif
 
 if !ENABLE_NEURON
@@ -83,6 +84,7 @@ gin_cq_math_SOURCES = $(base_sources) gin_cq_math.cpp
 gin_close_progress_SOURCES = $(base_sources) gin_close_progress.cpp
 gin_resource_registry_SOURCES = $(base_sources) gin_resource_registry.cpp
 gin_comm_id_lifecycle_SOURCES = $(base_sources) gin_comm_id_lifecycle.cpp
+gin_flow_policy_SOURCES = $(base_sources) gin_flow_policy.cpp
 
 TESTS = $(noinst_PROGRAMS)
 endif
