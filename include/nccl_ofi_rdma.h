@@ -1828,6 +1828,9 @@ public:
 	/* Message scheduler */
 	nccl_net_ofi_threshold_scheduler scheduler;
 
+	/* Rail of the next control message, round-robin */
+	uint16_t next_ctrl_rail_id = 0;
+
 protected:
 	/* Maximum RMA inject size supported by the control endpoint. */
 	size_t max_control_write_inline_size = 0;
