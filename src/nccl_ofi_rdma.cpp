@@ -155,7 +155,9 @@ static inline int free_base_req(uint64_t *num_inflight_reqs,
 				nccl_net_ofi_rdma_req *req,
 				bool dec_inflight_reqs);
 
-static inline int check_post_rx_buff_req(nccl_net_ofi_rdma_req *rx_buff_req);
+static inline int check_post_rx_buff_req(nccl_net_ofi_rdma_ep_t &ep,
+					 nccl_net_ofi_rdma_req *rx_buff_req)
+	REQUIRES(ep.ep_lock);
 
 
 /*
@@ -636,7 +638,7 @@ int nccl_net_ofi_rdma_ep_t::repost_rx_buff(nccl_net_ofi_rdma_req *rx_buff_req)
 	int ret = 0;
 
 	/* First, repost this rx buffer */
-	ret = rx_buff_req->post_with_pending_retry();
+	ret = rx_buff_req->post_with_pending_retry(*this);
 	if (OFI_UNLIKELY(ret != 0)) {
 		return ret;
 	}
@@ -717,6 +719,7 @@ int nccl_net_ofi_rdma_recv_comm::eager_match_recv(nccl_net_ofi_rdma_req *recv_re
  * For sub_idx > 0, we complete via inc_recv_seg_completion.
  */
 int nccl_net_ofi_rdma_recv_comm::eager_copy_to_sub_recv(
+				  nccl_net_ofi_ep_t &comm_ep,
 				  nccl_net_ofi_rdma_req *recv_req,
 				  nccl_net_ofi_rdma_req *rx_buff_req,
 				  int sub_idx)
@@ -726,7 +729,8 @@ int nccl_net_ofi_rdma_recv_comm::eager_copy_to_sub_recv(
 
 	if (rx_buff_data->recv_len == 0) {
 		/* Zero-sized: repost buffer and complete */
-		int ret = check_post_rx_buff_req(rx_buff_req);
+		int ret = check_post_rx_buff_req(static_cast<nccl_net_ofi_rdma_ep_t &>(comm_ep),
+						 rx_buff_req);
 		if (ret != 0) return ret;
 		if (recv_data->num_recvs > 1) {
 			return inc_recv_seg_completion(recv_data, 0);
@@ -739,7 +743,7 @@ int nccl_net_ofi_rdma_recv_comm::eager_copy_to_sub_recv(
 		/* Single recv: use existing eager_copy_req path */
 		int ret = alloc_eager_copy_req(recv_req, this, sub_idx, rx_buff_req);
 		if (ret != 0) return ret;
-		return recv_data->recvs[sub_idx].eager_copy_req->post_with_pending_retry();
+		return recv_data->recvs[sub_idx].eager_copy_req->post_with_pending_retry(comm_ep);
 	}
 
 	/* Multi-recv sub: do inline fi_read to the sub-recv buffer.
@@ -750,7 +754,7 @@ int nccl_net_ofi_rdma_recv_comm::eager_copy_to_sub_recv(
 	 * For grouped, we complete via recv_segms. */
 	int ret = alloc_eager_copy_req(recv_req, this, sub_idx, rx_buff_req);
 	if (ret != 0) return ret;
-	return recv_data->recvs[sub_idx].eager_copy_req->post_with_pending_retry();
+	return recv_data->recvs[sub_idx].eager_copy_req->post_with_pending_retry(comm_ep);
 }
 
 /*
@@ -762,7 +766,7 @@ int nccl_net_ofi_rdma_recv_comm::eager_copy_to_sub_recv(
  *   Once group fully satisfied (by eager + writes), advance seq.
  *   Stops if group is not fully satisfied by eager alone (writes will finish it).
  */
-int nccl_net_ofi_rdma_recv_comm::drain_recv_eager_queue()
+int nccl_net_ofi_rdma_recv_comm::drain_recv_eager_queue(nccl_net_ofi_ep_t &comm_ep)
 {
 	bool skipping = false;
 	uint16_t tmp_last_eager_seq = this->last_eager_seq;
@@ -826,7 +830,7 @@ int nccl_net_ofi_rdma_recv_comm::drain_recv_eager_queue()
 			rdma_recv_req *recv_data = static_cast<rdma_recv_req *>(recv_req);
 			int sub_idx = eager_match_recv(recv_req, entry->tag);
 			if (sub_idx >= 0) {
-				this->eager_copy_to_sub_recv(recv_req, entry->rx_buff_req, sub_idx);
+				this->eager_copy_to_sub_recv(comm_ep, recv_req, entry->rx_buff_req, sub_idx);
 				entry->handled = true;
 				bool all_consumed = true;
 				for (int i = 0; i < recv_data->num_recvs; i++) {
@@ -869,16 +873,16 @@ int nccl_net_ofi_rdma_recv_comm::drain_recv_eager_queue()
  * @brief	Handle receiving an RDMA eager message.
  */
 int nccl_net_ofi_rdma_recv_comm::handle_eager_recv(
+					     nccl_net_ofi_ep_t &comm_ep,
 					     uint16_t msg_seq_num,
 					     nccl_net_ofi_rdma_req *rx_buff_req,
 						 uint16_t rail_id)
 {
 	int ret;
-	nccl_net_ofi_rdma_ep_t *local_ep = (nccl_net_ofi_rdma_ep_t *)this->ep.get();
-	local_ep->ep_lock.assert_held();
 
 	/* Decrease rx buffer count. It will be incremented again when reposting */
-	ret = local_ep->decrease_rx_buff_cnt(static_cast<rdma_rx_buff_req *>(rx_buff_req)->rail);
+	ret = static_cast<nccl_net_ofi_rdma_ep_t &>(comm_ep).decrease_rx_buff_cnt(
+		static_cast<rdma_rx_buff_req *>(rx_buff_req)->rail);
 	if (ret != 0) {
 		return ret;
 	}
@@ -916,21 +920,20 @@ int nccl_net_ofi_rdma_recv_comm::handle_eager_recv(
 	NCCL_OFI_TRACE_EAGER_RECV(this->dev_id, rail_id, this, msg_seq_num,
 							eager_tag);
 
-	ret = this->drain_recv_eager_queue();
+	ret = this->drain_recv_eager_queue(comm_ep);
 
 	return ret;
 }
 
 static int finish_connect(nccl_net_ofi_rdma_send_comm *s_comm);
 
-static int handle_close_msg_recv(nccl_net_ofi_rdma_req *rx_buff_req)
+static int handle_close_msg_recv(nccl_net_ofi_rdma_ep_t &ep, nccl_net_ofi_rdma_req *rx_buff_req)
+	REQUIRES(ep.ep_lock)
 {
 
 	rdma_rx_buff_req *rx_buff_data = static_cast<rdma_rx_buff_req *>(rx_buff_req);
 
-	nccl_net_ofi_rdma_ep_t *ep = rx_buff_data->ep;
-	ep->ep_lock.assert_held();
-	nccl_net_ofi_rdma_device_t *device = ep->rdma_endpoint_get_device();
+	nccl_net_ofi_rdma_device_t *device = ep.rdma_endpoint_get_device();
 
 	nccl_net_ofi_rdma_close_msg_t *close_msg =
 		rx_get_close_msg(rx_buff_data);
@@ -947,7 +950,7 @@ static int handle_close_msg_recv(nccl_net_ofi_rdma_req *rx_buff_req)
 	s_comm->received_close_message = true;
 	s_comm->n_ctrl_expected = close_msg->ctrl_counter;
 
-	return ep->repost_rx_buff(rx_buff_req);
+	return ep.repost_rx_buff(rx_buff_req);
 }
 
 /**
@@ -955,8 +958,11 @@ static int handle_close_msg_recv(nccl_net_ofi_rdma_req *rx_buff_req)
  * 		connect messages (l_comm), connect response messages (s_comm),
  * 		RDMA control messages (s_comm), eager messages (r_comm).
  */
-static inline int handle_rx_buff_recv(nccl_net_ofi_rdma_device_t *device, uint16_t rail_id, struct fi_cq_data_entry *cq_entry,
-				     nccl_net_ofi_rdma_req *rx_buff_req, bool eager)
+static inline int handle_rx_buff_recv(nccl_net_ofi_rdma_ep_t &ep,
+				      nccl_net_ofi_rdma_device_t *device, uint16_t rail_id,
+				      struct fi_cq_data_entry *cq_entry,
+				      nccl_net_ofi_rdma_req *rx_buff_req, bool eager)
+	REQUIRES(ep.ep_lock)
 {
 	int ret = 0;
 	rdma_rx_buff_req *rx_buff_data = NULL;
@@ -979,16 +985,14 @@ static inline int handle_rx_buff_recv(nccl_net_ofi_rdma_device_t *device, uint16
 
 
 	/* Make sure the rx message is coming from the right place */
-#ifndef NDEBUG
-	nccl_net_ofi_rdma_ep_t *ep = rx_buff_data->ep;
+	assert(rx_buff_data->ep == &ep);
 	if (eager) {
 		/* Eager messages should be received on data rails */
-		assert(rx_buff_data->rail == ep->rdma_endpoint_get_rail(rail_id));
+		assert(rx_buff_data->rail == ep.rdma_endpoint_get_rail(rail_id));
 	} else {
 		/* Non-eager messages should be received on the control rail */
-		assert(rx_buff_data->rail == ep->rdma_endpoint_get_control_rail(rail_id));
+		assert(rx_buff_data->rail == ep.rdma_endpoint_get_control_rail(rail_id));
 	}
-#endif
 
 	/* The first 4 bits are the type, but we don't have a base
 	 * header type.  So cast to a close message and lookup the
@@ -1000,7 +1004,7 @@ static inline int handle_rx_buff_recv(nccl_net_ofi_rdma_device_t *device, uint16
 	case NCCL_OFI_RDMA_MSG_CLOSE:
 		assert(cq_entry->len == sizeof(nccl_net_ofi_rdma_close_msg_t));
 
-		ret = handle_close_msg_recv(rx_buff_req);
+		ret = handle_close_msg_recv(ep, rx_buff_req);
 
 		break;
 	case NCCL_OFI_RDMA_MSG_EAGER:
@@ -1018,7 +1022,12 @@ static inline int handle_rx_buff_recv(nccl_net_ofi_rdma_device_t *device, uint16
 			goto exit;
 		}
 
-		ret = r_comm->handle_eager_recv(GET_SEQ_NUM_FROM_IMM(cq_entry->data), rx_buff_req, rail_id);
+		/* The comm ID in the immediate data must name a comm on the
+		   endpoint whose CQ is being polled */
+		assert(r_comm->ep.get() == &ep);
+
+		ret = r_comm->handle_eager_recv(ep, GET_SEQ_NUM_FROM_IMM(cq_entry->data),
+						rx_buff_req, rail_id);
 		if (OFI_UNLIKELY(ret != 0)) {
 			goto exit;
 		}
@@ -1207,7 +1216,8 @@ nccl_net_ofi_rdma_req *nccl_net_ofi_rdma_context::get_req(uint16_t rail_id)
  * @return	0, on success
  *		error, on others
  */
-int nccl_net_ofi_rdma_context::handle_cq_entry(struct fi_cq_entry *cq_entry_base,
+int nccl_net_ofi_rdma_context::handle_cq_entry(nccl_net_ofi_ep_t &ep,
+					       struct fi_cq_entry *cq_entry_base,
 					       uint16_t rail_id)
 {
 	int ret = 0;
@@ -1233,16 +1243,17 @@ int nccl_net_ofi_rdma_context::handle_cq_entry(struct fi_cq_entry *cq_entry_base
 	if (comp_flags & FI_RECV) {
 
 		nccl_net_ofi_rdma_device_t *device =
-		static_cast<rdma_rx_buff_req *>(req)->ep->rdma_endpoint_get_device();
+			static_cast<nccl_net_ofi_rdma_ep_t &>(ep).rdma_endpoint_get_device();
 		/* Receive completions */
-		ret = handle_rx_buff_recv(device, rail_id, cq_entry, req,
+		ret = handle_rx_buff_recv(static_cast<nccl_net_ofi_rdma_ep_t &>(ep), device,
+					  rail_id, cq_entry, req,
 					  comp_flags & FI_REMOTE_CQ_DATA);
 
 	} else if (comp_flags & (FI_SEND | FI_WRITE | FI_READ)) {
 		/* All other completion types dispatch to a single virtual
 		 * handler on the request; the subclass branches internally
 		 * on comp_flags as needed. */
-		ret = req->handle_completion(comp_flags, rail_id);
+		ret = req->handle_completion(ep, comp_flags, rail_id);
 	} else {
 		NCCL_OFI_WARN("Unexpected comp_flags on cq event 0x%016" PRIX64, comp_flags);
 		ret = -EINVAL;
@@ -1252,10 +1263,12 @@ int nccl_net_ofi_rdma_context::handle_cq_entry(struct fi_cq_entry *cq_entry_base
 }
 
 
-static inline int rdma_process_completions(struct fi_cq_data_entry *cq_entry,
+static inline int rdma_process_completions(nccl_net_ofi_rdma_ep_t &ep,
+					   struct fi_cq_data_entry *cq_entry,
 					   uint64_t num_cqes,
 					   nccl_net_ofi_rdma_device_t *device,
 					   uint16_t rail_id)
+	REQUIRES(ep.ep_lock)
 {
 	int ret = 0;
 
@@ -1282,7 +1295,8 @@ static inline int rdma_process_completions(struct fi_cq_data_entry *cq_entry,
 		nccl_net_ofi_context *ctx = cpp_container_of(op_ctx,
 							     &nccl_net_ofi_context::ofi_ctx);
 
-		ret = ctx->handle_cq_entry(reinterpret_cast<struct fi_cq_entry *>(&cq_entry[comp_idx]),
+		ret = ctx->handle_cq_entry(ep,
+					   reinterpret_cast<struct fi_cq_entry *>(&cq_entry[comp_idx]),
 					   rail_id);
 		if (ret != 0) {
 			NCCL_OFI_WARN("Context progress failed: %d", ret);
@@ -1300,7 +1314,8 @@ static inline int rdma_process_completions(struct fi_cq_data_entry *cq_entry,
  * @return	0, on success
  *		error, on others
  */
-int nccl_net_ofi_rdma_context::handle_error_entry(struct fid_cq *cq,
+int nccl_net_ofi_rdma_context::handle_error_entry([[maybe_unused]] nccl_net_ofi_ep_t &ep,
+						  struct fid_cq *cq,
 						  struct fi_cq_err_entry *err_entry,
 						  uint16_t rail_id)
 {
@@ -1349,12 +1364,16 @@ static inline void *rdma_req_get_ofi_context(nccl_net_ofi_rdma_req *req, uint16_
  * @return	0 on success or on successful enqueue after -FI_EAGAIN
  *		negative errno on other errors
  */
-int nccl_net_ofi_rdma_req::post_with_pending_retry()
+int nccl_net_ofi_rdma_req::post_with_pending_retry(nccl_net_ofi_ep_t &ep)
 {
+	/* The pending queue must be this request's endpoint's queue.  Rx
+	 * buffer requests have no comm; their callers check rx_buff->ep. */
+	assert(this->comm == nullptr || this->comm->ep.get() == &ep);
+
 	int rc = this->post();
 
 	if (rc == -FI_EAGAIN) {
-		this->enqueue_pending(false);
+		static_cast<nccl_net_ofi_rdma_ep_t &>(ep).enqueue_pending(this, false);
 		rc = 0;
 	}
 
@@ -1362,33 +1381,28 @@ int nccl_net_ofi_rdma_req::post_with_pending_retry()
 }
 
 /*
- * @brief	Push this request onto the endpoint's pending queue.
+ * @brief	Push a request onto this endpoint's pending queue.
  *
  * Centralises the push used by both the initial failure path
  * (post_with_pending_retry) and the retry loop (process_pending_reqs).
- * Caller must hold the endpoint's ep_lock.
  *
  * @param push_front	true  => push to the front (retry loop keeps the
  *			         same request at the head for the next call)
  *			false => push to the back (FIFO for fresh failures)
  */
-void nccl_net_ofi_rdma_req::enqueue_pending(bool push_front)
+void nccl_net_ofi_rdma_ep_t::enqueue_pending(nccl_net_ofi_rdma_req *req, bool push_front)
 {
-	nccl_net_ofi_rdma_ep_t *ep =
-		(nccl_net_ofi_rdma_ep_t *)this->comm->ep.get();
-	ep->ep_lock.assert_held();
-
 	if (push_front) {
-		ep->pending_reqs_queue.push_front(this);
+		this->pending_reqs_queue.push_front(req);
 	} else {
-		ep->pending_reqs_queue.push_back(this);
+		this->pending_reqs_queue.push_back(req);
 	}
 
 	/* Only trace fresh enqueues (push_back), not retry re-enqueues
 	 * (push_front) so the trace volume matches the pre-refactor
 	 * behavior and reflects new congestion events only. */
 	if (!push_front) {
-		NCCL_OFI_TRACE_PENDING_INSERT(this);
+		NCCL_OFI_TRACE_PENDING_INSERT(req);
 	}
 }
 
@@ -1415,7 +1429,7 @@ int nccl_net_ofi_rdma_ep_t::process_pending_reqs()
 			break;
 		} else if (rc == -FI_EAGAIN) {
 			/* Put the request in the front of the queue and try again later */
-			req->enqueue_pending(true);
+			this->enqueue_pending(req, true);
 			rc = 0;
 			break;
 		}
@@ -1425,8 +1439,10 @@ int nccl_net_ofi_rdma_ep_t::process_pending_reqs()
 }
 
 
-static inline int rdma_process_error_entry(struct fi_cq_err_entry *err_entry, struct fid_cq *cq,
+static inline int rdma_process_error_entry(nccl_net_ofi_rdma_ep_t &ep,
+					   struct fi_cq_err_entry *err_entry, struct fid_cq *cq,
 					   uint16_t rail_id)
+	REQUIRES(ep.ep_lock)
 {
 	if (err_entry->flags & FI_REMOTE_WRITE) {
 		/* On some providers (including EFA), we cannot rely on the cq data
@@ -1450,11 +1466,13 @@ static inline int rdma_process_error_entry(struct fi_cq_err_entry *err_entry, st
 	nccl_net_ofi_context *ctx = cpp_container_of(op_ctx,
 						     &nccl_net_ofi_context::ofi_ctx);
 
-	return ctx->handle_error_entry(cq, err_entry, rail_id);
+	return ctx->handle_error_entry(ep, cq, err_entry, rail_id);
 }
 
 
-static ssize_t ofi_process_cq_rail(nccl_net_ofi_rdma_device_t *device, nccl_net_ofi_rdma_cq_rail_t *rail)
+static ssize_t ofi_process_cq_rail(nccl_net_ofi_rdma_ep_t &ep, nccl_net_ofi_rdma_device_t *device,
+				   nccl_net_ofi_rdma_cq_rail_t *rail)
+	REQUIRES(ep.ep_lock)
 {
 	struct fi_cq_data_entry cqe_buffers[cq_read_count];
 	ssize_t rc = 0;
@@ -1463,7 +1481,7 @@ static ssize_t ofi_process_cq_rail(nccl_net_ofi_rdma_device_t *device, nccl_net_
 	/* Receive completions for the given endpoint */
 	rc = fi_cq_read(rail->cq.get(), cqe_buffers, cq_read_count);
 	if (rc > 0) {
-		ret = rdma_process_completions(cqe_buffers, rc, device, rail->rail_id);
+		ret = rdma_process_completions(ep, cqe_buffers, rc, device, rail->rail_id);
 		if (OFI_UNLIKELY(ret != 0)) {
 			return static_cast<ssize_t>(ret);
 		}
@@ -1490,7 +1508,7 @@ static ssize_t ofi_process_cq_rail(nccl_net_ofi_rdma_device_t *device, nccl_net_
 			return rc;
 		}
 
-		ret = rdma_process_error_entry(&err_entry, rail->cq.get(), rail->rail_id);
+		ret = rdma_process_error_entry(ep, &err_entry, rail->cq.get(), rail->rail_id);
 		return static_cast<ssize_t>(ret);
 	} else if (rc == -FI_EAGAIN) {
 		return 0;
@@ -1518,7 +1536,7 @@ int nccl_net_ofi_rdma_ep_t::ofi_process_cq(func done_check)
 		for (uint16_t rail_id = 0; rail_id != this->num_rails; ++rail_id) {
 			nccl_net_ofi_rdma_cq_rail_t *rail = this->rdma_endpoint_get_cq_rail(rail_id);
 
-			ssize_t count = ofi_process_cq_rail(device, rail);
+			ssize_t count = ofi_process_cq_rail(*this, device, rail);
 			if (count < 0) {
 				return static_cast<int>(count);
 			}
@@ -2311,7 +2329,8 @@ int rdma_recv_segms_req::post()
 	return -EINVAL;
 }
 
-int nccl_net_ofi_rdma_req::handle_completion([[maybe_unused]] uint64_t comp_flags, [[maybe_unused]] uint16_t rail_id)
+int nccl_net_ofi_rdma_req::handle_completion([[maybe_unused]] nccl_net_ofi_ep_t &ep,
+				[[maybe_unused]] uint64_t comp_flags, [[maybe_unused]] uint16_t rail_id)
 {
 	NCCL_OFI_WARN("CQ completion (flags 0x%016" PRIx64 ") from unexpected request type %d",
 		      comp_flags, this->get_type());
@@ -2755,7 +2774,8 @@ int rdma_eager_copy_req::post()
  * a warning and return -EINVAL.
  */
 
-int rdma_send_req::handle_completion(uint64_t comp_flags, uint16_t rail_id)
+int rdma_send_req::handle_completion([[maybe_unused]] nccl_net_ofi_ep_t &ep,
+				uint64_t comp_flags, uint16_t rail_id)
 {
 
 	if (comp_flags & FI_SEND) {
@@ -2781,7 +2801,8 @@ int rdma_send_req::handle_completion(uint64_t comp_flags, uint16_t rail_id)
 	return -EINVAL;
 }
 
-int rdma_send_close_req::handle_completion([[maybe_unused]] uint64_t comp_flags, [[maybe_unused]] uint16_t rail_id)
+int rdma_send_close_req::handle_completion([[maybe_unused]] nccl_net_ofi_ep_t &ep,
+				[[maybe_unused]] uint64_t comp_flags, [[maybe_unused]] uint16_t rail_id)
 {
 	assert(comp_flags & FI_SEND);
 	return inc_req_completion(this, sizeof(nccl_net_ofi_rdma_close_msg_t), 1);
@@ -2794,7 +2815,8 @@ int rdma_send_close_req::handle_completion([[maybe_unused]] uint64_t comp_flags,
  * @return	0, on success
  *		non-zero, on error
  */
-int rdma_recv_req::handle_completion([[maybe_unused]] uint64_t comp_flags, uint16_t rail_id)
+int rdma_recv_req::handle_completion([[maybe_unused]] nccl_net_ofi_ep_t &ep,
+				[[maybe_unused]] uint64_t comp_flags, uint16_t rail_id)
 {
 	/* Recv ctrl message write completion */
 	assert(comp_flags & FI_WRITE);
@@ -2809,7 +2831,8 @@ int rdma_recv_req::handle_completion([[maybe_unused]] uint64_t comp_flags, uint1
 	return inc_req_completion(this, 0, this->total_num_compls);
 }
 
-int rdma_rma_op_req::handle_completion(uint64_t comp_flags, [[maybe_unused]] uint16_t rail_id)
+int rdma_rma_op_req::handle_completion([[maybe_unused]] nccl_net_ofi_ep_t &ep,
+				uint64_t comp_flags, [[maybe_unused]] uint16_t rail_id)
 {
 	if (comp_flags & FI_WRITE) {
 		/* Local-initiated RMA write is complete.  Only the WRITE
@@ -2837,7 +2860,8 @@ int rdma_rma_op_req::handle_completion(uint64_t comp_flags, [[maybe_unused]] uin
  * the request complete (managing num_pending_flush_comps so that
  * test() can coordinate with the completion event).
  */
-int rdma_flush_req::handle_completion([[maybe_unused]] uint64_t comp_flags, [[maybe_unused]] uint16_t rail_id)
+int rdma_flush_req::handle_completion([[maybe_unused]] nccl_net_ofi_ep_t &ep,
+				[[maybe_unused]] uint64_t comp_flags, [[maybe_unused]] uint16_t rail_id)
 {
 	assert(comp_flags & FI_READ);
 	int ret = 0;
@@ -2881,7 +2905,8 @@ int rdma_flush_req::handle_completion([[maybe_unused]] uint64_t comp_flags, [[ma
  * @return	0, on success
  *		non-zero, on error
  */
-int rdma_eager_copy_req::handle_completion([[maybe_unused]] uint64_t comp_flags, [[maybe_unused]] uint16_t rail_id)
+int rdma_eager_copy_req::handle_completion(nccl_net_ofi_ep_t &ep,
+				[[maybe_unused]] uint64_t comp_flags, [[maybe_unused]] uint16_t rail_id)
 {
 	assert(comp_flags & FI_READ);
 	int ret = 0;
@@ -2897,7 +2922,8 @@ int rdma_eager_copy_req::handle_completion([[maybe_unused]] uint64_t comp_flags,
 	size_t eager_size = rx_data->recv_len;
 
 	/* Check posted count and re-post rx buffer if needed */
-	ret = check_post_rx_buff_req(this->eager_rx_buff_req);
+	ret = check_post_rx_buff_req(static_cast<nccl_net_ofi_rdma_ep_t &>(ep),
+				     this->eager_rx_buff_req);
 	if (ret != 0) {
 		NCCL_OFI_WARN("Failed call to check_post_rx_buff_req");
 		return ret;
@@ -3601,7 +3627,7 @@ int nccl_net_ofi_rdma_recv_comm::recv(int n, void **buffers,
 		rdma_rx_buff_req *rx_buff_data = static_cast<rdma_rx_buff_req *>(rx_buff_req);
 		if (rx_buff_data->recv_len == 0) {
 			/* Special case for zero-sized messages */
-			ret = check_post_rx_buff_req(rx_buff_req);
+			ret = check_post_rx_buff_req(*endpoint, rx_buff_req);
 			if (ret != 0) {
 				NCCL_OFI_WARN("Failed call to check_post_rx_buff_req");
 				return ret;
@@ -3627,7 +3653,7 @@ int nccl_net_ofi_rdma_recv_comm::recv(int n, void **buffers,
 
 	/* Send ctrl msg */
 	this->n_ctrl_sent += 1;
-	ret = req->post_with_pending_retry();
+	ret = req->post_with_pending_retry(*endpoint);
 	if (OFI_UNLIKELY(ret != 0)) {
 		/* TODO: Remove req from message buffer */
 		goto error;
@@ -3642,7 +3668,7 @@ int nccl_net_ofi_rdma_recv_comm::recv(int n, void **buffers,
 			}
 		} else {
 			/* Post eager copy */
-			ret = recv_data->recvs[0].eager_copy_req->post_with_pending_retry();
+			ret = recv_data->recvs[0].eager_copy_req->post_with_pending_retry(*endpoint);
 			if (ret != 0) {
 				NCCL_OFI_WARN("Failed to issue eager read");
 				/* TODO: Remove req from message buffer */
@@ -3658,7 +3684,7 @@ int nccl_net_ofi_rdma_recv_comm::recv(int n, void **buffers,
 
 	/* Drain receiver eager queue: new recv() may unblock pending eager messages */
 	if (!this->recv_eager_list.empty()) {
-		int drain_ret = this->drain_recv_eager_queue();
+		int drain_ret = this->drain_recv_eager_queue(*endpoint);
 		if (drain_ret != 0) {
 			ret = drain_ret;
 			goto error;
@@ -4037,7 +4063,7 @@ static inline int progress_closing_recv_comm(nccl_net_ofi_rdma_recv_comm *r_comm
 				return ret;
 			}
 
-			ret = r_comm->send_close_req->post_with_pending_retry();
+			ret = r_comm->send_close_req->post_with_pending_retry(*ep);
 			if (ret != 0) {
 				return ret;
 			}
@@ -4454,7 +4480,7 @@ int nccl_net_ofi_rdma_recv_comm::flush(int n, void **buffers,
 	NCCL_OFI_TRACE_FLUSH(req, base_req);
 
 	if (!network_busy) {
-		rc = req->post_with_pending_retry();
+		rc = req->post_with_pending_retry(*endpoint);
 		if (OFI_UNLIKELY(rc != 0)) {
 			NCCL_OFI_WARN("Call to post_with_pending_retry failed: %zu", rc);
 			ret = rc;
@@ -4658,7 +4684,7 @@ int nccl_net_ofi_rdma_recv_comm::read(void* dest, size_t size, void* mhandle,
 
 	/* Try posting RMA read */
 
-	ret = req->post_with_pending_retry();
+	ret = req->post_with_pending_retry(*endpoint);
 	if (ret != 0) {
 		NCCL_OFI_WARN("Failed to issue eager read");
 		/* TODO: Remove req from message buffer */
@@ -5011,16 +5037,19 @@ static int close_listen_recv_comm(nccl_net_ofi_rdma_listen_comm *l_comm)
 }
 
 
-static int accept_wait_for_connection(nccl_net_ofi_rdma_domain_t *domain,
+/*
+ * @param	l_comm_ep
+ *		The listen comm's endpoint, locked by the caller (accept())
+ */
+static int accept_wait_for_connection(nccl_net_ofi_rdma_ep_t *l_comm_ep,
+				      nccl_net_ofi_rdma_domain_t *domain,
 				      nccl_net_ofi_rdma_listen_comm *l_comm,
 				      nccl_net_ofi_rdma_recv_comm **r_comm_ptr)
+	REQUIRES(l_comm_ep->ep_lock)
 {
 	int dev_id = l_comm->dev_id;
 
-	/* Retrieve and validate endpoint */
-	nccl_net_ofi_rdma_ep_t *l_comm_ep = (nccl_net_ofi_rdma_ep_t *)l_comm->ep.get();
 	assert(l_comm_ep != NULL);
-	l_comm_ep->ep_lock.assert_held();
 	nccl_net_ofi_rdma_ep_t *ep = NULL;
 
 	nccl_net_ofi_rdma_recv_comm *r_comm = nullptr;
@@ -5153,7 +5182,7 @@ int nccl_net_ofi_rdma_listen_comm::accept(nccl_net_ofi_recv_comm **recv_comm)
 
 		assert(this->r_comm == nullptr);
 
-		ret = accept_wait_for_connection(domain, this, &this->r_comm);
+		ret = accept_wait_for_connection(endpoint, domain, this, &this->r_comm);
 		if (ret != 0) {
 			goto exit;
 		} else if (this->r_comm == nullptr) {
@@ -5478,12 +5507,13 @@ static ssize_t send_ctrl_post(nccl_net_ofi_rdma_recv_comm *r_comm,
 	return rc;
 }
 
-static inline int check_post_rx_buff_req(nccl_net_ofi_rdma_req *rx_buff_req)
+static inline int check_post_rx_buff_req(nccl_net_ofi_rdma_ep_t &ep,
+					 nccl_net_ofi_rdma_req *rx_buff_req)
 {
 	int ret = 0;
 	rdma_rx_buff_req *rx_buff_data = static_cast<rdma_rx_buff_req *>(rx_buff_req);
-	nccl_net_ofi_rdma_ep_t *ep = rx_buff_data->ep;
-	ep->ep_lock.assert_held();
+	/* The rx buffer must belong to the endpoint whose lock is held */
+	assert(rx_buff_data->ep == &ep);
 
 	nccl_net_ofi_rdma_ep_rail_t *rail = rx_buff_data->rail;
 
@@ -5495,13 +5525,13 @@ static inline int check_post_rx_buff_req(nccl_net_ofi_rdma_req *rx_buff_req)
 
 	if (need_post) {
 		/* Attempt to re-post rx buffer */
-		ret = rx_buff_req->post_with_pending_retry();
+		ret = rx_buff_req->post_with_pending_retry(ep);
 		if (OFI_UNLIKELY(ret != 0)) {
 			return ret;
 		}
 
 		/* Post more buffers if needed */
-		ret = ep->check_post_rx_buffers_rail(rail);
+		ret = ep.check_post_rx_buffers_rail(rail);
 	} else {
 		ret = rx_buff_req->free(false);
 		if (ret != 0) {
@@ -5807,7 +5837,7 @@ int nccl_net_ofi_rdma_send_comm::send(void *data, size_t size, int tag,
 	/* Try posting RDMA write for received RDMA control messages */
 	if (have_ctrl || eager) {
 
-		ret = req->post_with_pending_retry();
+		ret = req->post_with_pending_retry(*endpoint);
 		if (OFI_UNLIKELY(ret != 0)) {
 			/* TODO: Remove req from message buffer */
 			ret = -ENOTSUP;
@@ -6124,7 +6154,7 @@ static int rma_write_impl(nccl_net_ofi_send_comm *send_comm, void* src, size_t s
 
 	/* Try posting RMA write with write_inline interface */
 
-	ret = req->post_with_pending_retry();
+	ret = req->post_with_pending_retry(*ep);
 	if (OFI_UNLIKELY(ret != 0)) {
 		ret = -ENOTSUP;
 		goto error;

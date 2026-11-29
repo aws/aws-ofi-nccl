@@ -415,9 +415,11 @@ typedef struct rdma_req_recv_sub {
  */
 class nccl_net_ofi_rdma_context : public nccl_net_ofi_context {
 public:
-	int handle_cq_entry(struct fi_cq_entry *cq_entry, uint16_t rail_id) override;
-	int handle_error_entry(struct fid_cq *cq, struct fi_cq_err_entry *err_entry,
-			       uint16_t rail_id) override;
+	int handle_cq_entry(nccl_net_ofi_ep_t &ep, struct fi_cq_entry *cq_entry,
+			    uint16_t rail_id) REQUIRES(ep.ep_lock) override;
+	int handle_error_entry(nccl_net_ofi_ep_t &ep, struct fid_cq *cq,
+			       struct fi_cq_err_entry *err_entry,
+			       uint16_t rail_id) REQUIRES(ep.ep_lock) override;
 	nccl_net_ofi_rdma_req *get_req(uint16_t rail_id);
 };
 
@@ -487,23 +489,12 @@ public:
 	 *
 	 * This is the common post-with-retry entry point for both send and
 	 * receive direction callers.  The pending queue lives on the
-	 * endpoint, which is reached via this->comm->ep, so it works for
-	 * send_comm and recv_comm requests alike. */
-	int post_with_pending_retry();
-
-	/* Push this request onto the endpoint's pending requests queue.
+	 * endpoint, so it works for send_comm and recv_comm requests alike.
 	 *
-	 * The queue lives on the endpoint, but the two callers that
-	 * enqueue are a request method (post_with_pending_retry) and an
-	 * endpoint method (process_pending_reqs).  Centralise the push
-	 * here so the pattern is not duplicated.  Caller must hold the
-	 * endpoint's ep_lock.
-	 *
-	 * TODO: The endpoint owns the pending queue and arguably should
-	 * own this method too.  Leaving it on the request for now because
-	 * the enqueue pattern lived here historically; revisit once the
-	 * ep/req relationship is redesigned. */
-	void enqueue_pending(bool push_front);
+	 * ep must be this request's endpoint (this->comm->ep), and the
+	 * caller must hold its ep_lock.  It is typed as the base endpoint
+	 * because nccl_net_ofi_rdma_ep_t is incomplete here. */
+	int post_with_pending_retry(nccl_net_ofi_ep_t &ep) REQUIRES(ep.ep_lock);
 
 	/* Handle a libfabric CQ completion for this request.  The
 	 * dispatcher in handle_cq_entry strips off the FI_RECV path
@@ -517,8 +508,12 @@ public:
 	 * The base class implementation logs a warning and returns
 	 * -EINVAL: it is only reached when a completion arrives on a
 	 * request type that has no corresponding override (which would
-	 * indicate a programming error). */
-	virtual int handle_completion(uint64_t comp_flags, uint16_t rail_id);
+	 * indicate a programming error).
+	 *
+	 * ep is the endpoint whose CQ is being polled; the caller holds
+	 * its ep_lock. */
+	virtual int handle_completion(nccl_net_ofi_ep_t &ep, uint64_t comp_flags,
+				      uint16_t rail_id) REQUIRES(ep.ep_lock);
 
 protected:
 	/* Subclasses construct via this constructor, supplying their
@@ -801,10 +796,17 @@ public:
 				nccl_net_ofi_rdma_mr_handle_t **buff_mr_handles,
 				nccl_net_ofi_rdma_req **ret_req,
 				bool recv_completion_optional);
-	int drain_recv_eager_queue();
-	int handle_eager_recv(uint16_t msg_seq_num, nccl_net_ofi_rdma_req *rx_buff_req, uint16_t rail_id);
+	/* The eager methods below take this communicator's endpoint, and
+	 * the caller must hold its ep_lock.  It is typed as the base
+	 * endpoint because nccl_net_ofi_rdma_ep_t is incomplete here. */
+	int drain_recv_eager_queue(nccl_net_ofi_ep_t &comm_ep) REQUIRES(comm_ep.ep_lock);
+	int handle_eager_recv(nccl_net_ofi_ep_t &comm_ep, uint16_t msg_seq_num,
+			      nccl_net_ofi_rdma_req *rx_buff_req, uint16_t rail_id)
+		REQUIRES(comm_ep.ep_lock);
 	int eager_match_recv(nccl_net_ofi_rdma_req *recv_req, int32_t eager_tag);
-	int eager_copy_to_sub_recv(nccl_net_ofi_rdma_req *recv_req, nccl_net_ofi_rdma_req *rx_buff_req, int sub_idx);
+	int eager_copy_to_sub_recv(nccl_net_ofi_ep_t &comm_ep, nccl_net_ofi_rdma_req *recv_req,
+				   nccl_net_ofi_rdma_req *rx_buff_req, int sub_idx)
+		REQUIRES(comm_ep.ep_lock);
 
 	/* CM receiver for connection establishment */
 	nccl_ofi_cm_receiver *receiver;
@@ -956,7 +958,8 @@ public:
 
 	int free(bool dec_inflight_reqs) override;
 	int post() override;
-	int handle_completion(uint64_t comp_flags, uint16_t rail_id) override;
+	int handle_completion(nccl_net_ofi_ep_t &ep, uint64_t comp_flags,
+			      uint16_t rail_id) REQUIRES(ep.ep_lock) override;
 
 private:
 	/* Post the eager-send path: prepend the eager header and send the
@@ -991,7 +994,8 @@ public:
 
 	int free(bool dec_inflight_reqs) override;
 	int post() override;
-	int handle_completion(uint64_t comp_flags, uint16_t rail_id) override;
+	int handle_completion(nccl_net_ofi_ep_t &ep, uint64_t comp_flags,
+			      uint16_t rail_id) REQUIRES(ep.ep_lock) override;
 	void write_completion_size(int *size_p);
 };
 
@@ -1011,7 +1015,8 @@ public:
 
 	int free(bool dec_inflight_reqs) override;
 	int post() override;
-	int handle_completion(uint64_t comp_flags, uint16_t rail_id) override;
+	int handle_completion(nccl_net_ofi_ep_t &ep, uint64_t comp_flags,
+			      uint16_t rail_id) REQUIRES(ep.ep_lock) override;
 	bool check_if_already_complete(int *size_p);
 };
 
@@ -1048,7 +1053,8 @@ public:
 	inline nccl_net_ofi_rdma_recv_comm *get_recv_comm() const { return static_cast<nccl_net_ofi_rdma_recv_comm *>(this->comm); }
 	int free(bool dec_inflight_reqs) override;
 	int post() override;
-	int handle_completion(uint64_t comp_flags, uint16_t rail_id) override;
+	int handle_completion(nccl_net_ofi_ep_t &ep, uint64_t comp_flags,
+			      uint16_t rail_id) REQUIRES(ep.ep_lock) override;
 };
 
 class rdma_rx_buff_req : public nccl_net_ofi_rdma_req {
@@ -1097,7 +1103,8 @@ public:
 
 	int free(bool dec_inflight_reqs) override;
 	int post() override;
-	int handle_completion(uint64_t comp_flags, uint16_t rail_id) override;
+	int handle_completion(nccl_net_ofi_ep_t &ep, uint64_t comp_flags,
+			      uint16_t rail_id) REQUIRES(ep.ep_lock) override;
 };
 
 class rdma_eager_copy_req : public nccl_net_ofi_rdma_req {
@@ -1114,7 +1121,8 @@ public:
 
 	int free(bool dec_inflight_reqs) override;
 	int post() override;
-	int handle_completion(uint64_t comp_flags, uint16_t rail_id) override;
+	int handle_completion(nccl_net_ofi_ep_t &ep, uint64_t comp_flags,
+			      uint16_t rail_id) REQUIRES(ep.ep_lock) override;
 };
 
 class rdma_recv_segms_req : public nccl_net_ofi_rdma_req {
@@ -1640,6 +1648,20 @@ public:
 	 * @return zero on success, negative errno value on non-success.
 	 */
 	int process_pending_reqs() REQUIRES(ep_lock);
+
+	/**
+	 * @brief	Push a request onto this endpoint's pending requests queue.
+	 *
+	 * Used by both the initial failure path
+	 * (nccl_net_ofi_rdma_req::post_with_pending_retry) and the retry
+	 * loop (process_pending_reqs).
+	 *
+	 * @param	push_front
+	 *		true pushes to the front (the retry loop keeps the same
+	 *		request at the head for the next call); false pushes to
+	 *		the back (FIFO for fresh failures)
+	 */
+	void enqueue_pending(nccl_net_ofi_rdma_req *req, bool push_front) REQUIRES(ep_lock);
 
 	/**
 	 * @brief	Process completion entries for the given completion queue.
