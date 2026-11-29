@@ -419,9 +419,11 @@ protected:
  */
 class nccl_net_ofi_sendrecv_context : public nccl_net_ofi_context {
 public:
-	int handle_cq_entry(struct fi_cq_entry *cq_entry, uint16_t rail_id) override;
-	int handle_error_entry(struct fid_cq *cq, struct fi_cq_err_entry *err_entry,
-			       uint16_t rail_id) override;
+	int handle_cq_entry(nccl_net_ofi_ep_t &ep, struct fi_cq_entry *cq_entry,
+			    uint16_t rail_id) REQUIRES(ep.ep_lock) override;
+	int handle_error_entry(nccl_net_ofi_ep_t &ep, struct fid_cq *cq,
+			       struct fi_cq_err_entry *err_entry,
+			       uint16_t rail_id) REQUIRES(ep.ep_lock) override;
 };
 
 class nccl_net_ofi_sendrecv_req : public nccl_net_ofi_req {

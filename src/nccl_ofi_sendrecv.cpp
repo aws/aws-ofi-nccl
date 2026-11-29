@@ -187,7 +187,8 @@ static inline void *sendrecv_req_get_ofi_context(nccl_net_ofi_sendrecv_req *req)
 }
 
 
-int nccl_net_ofi_sendrecv_context::handle_cq_entry(struct fi_cq_entry *cq_entry_base,
+int nccl_net_ofi_sendrecv_context::handle_cq_entry([[maybe_unused]] nccl_net_ofi_ep_t &ep,
+						   struct fi_cq_entry *cq_entry_base,
 						   uint16_t rail_id)
 {
 	auto cq_entry = reinterpret_cast<struct fi_cq_tagged_entry *>(cq_entry_base);
@@ -206,7 +207,8 @@ int nccl_net_ofi_sendrecv_context::handle_cq_entry(struct fi_cq_entry *cq_entry_
 }
 
 
-int nccl_net_ofi_sendrecv_context::handle_error_entry(struct fid_cq *cq,
+int nccl_net_ofi_sendrecv_context::handle_error_entry([[maybe_unused]] nccl_net_ofi_ep_t &ep,
+						      struct fid_cq *cq,
 						      struct fi_cq_err_entry *err_entry,
 						      uint16_t rail_id)
 {
@@ -228,8 +230,9 @@ int nccl_net_ofi_sendrecv_context::handle_error_entry(struct fid_cq *cq,
  * @return	0, on success
  *		error, on others
  */
-static inline int sendrecv_process_completions(struct fi_cq_tagged_entry *cq_entry,
-					       size_t num_cqes)
+static inline int sendrecv_process_completions(nccl_net_ofi_sendrecv_ep_t &ep,
+					       struct fi_cq_tagged_entry *cq_entry,
+					       size_t num_cqes) REQUIRES(ep.ep_lock)
 {
 	int ret = 0;
 
@@ -245,7 +248,7 @@ static inline int sendrecv_process_completions(struct fi_cq_tagged_entry *cq_ent
 		nccl_net_ofi_context *ctx = cpp_container_of(op_ctx,
 							     &nccl_net_ofi_context::ofi_ctx);
 
-		ret = ctx->handle_cq_entry(reinterpret_cast<struct fi_cq_entry *>
+		ret = ctx->handle_cq_entry(ep, reinterpret_cast<struct fi_cq_entry *>
 					   (&cq_entry[comp_idx]), 0);
 		if (ret != 0) {
 			NCCL_OFI_WARN("Context progress failed: %d", ret);
@@ -264,8 +267,9 @@ static inline int sendrecv_process_completions(struct fi_cq_tagged_entry *cq_ent
  * @return	0, on success
  *		error, on others
  */
-static int sendrecv_cq_process(struct fid_cq *cq)
+static int sendrecv_cq_process(nccl_net_ofi_sendrecv_ep_t &ep) REQUIRES(ep.ep_lock)
 {
+	struct fid_cq *cq = ep.cq.get();
 	ssize_t rc = 0;
 	int ret = 0;
 	struct fi_cq_tagged_entry cqe_tagged_buffers[cq_read_count];
@@ -275,7 +279,7 @@ static int sendrecv_cq_process(struct fid_cq *cq)
 		rc = fi_cq_read(cq, cqe_tagged_buffers, cq_read_count);
 		if (rc > 0) {
 			ret = sendrecv_process_completions(
-				cqe_tagged_buffers, rc);
+				ep, cqe_tagged_buffers, rc);
 			if (OFI_UNLIKELY(ret != 0))
 				goto exit;
 		}
@@ -312,7 +316,7 @@ static int sendrecv_cq_process(struct fid_cq *cq)
 					static_cast<struct fi_context2 *>(err_buffer.op_context);
 			nccl_net_ofi_context *ctx = cpp_container_of(op_ctx,
 								     &nccl_net_ofi_context::ofi_ctx);
-			ret = ctx->handle_error_entry(cq, &err_buffer, 0);
+			ret = ctx->handle_error_entry(ep, cq, &err_buffer, 0);
 			if (ret != 0) {
 				goto exit;
 			}
@@ -459,7 +463,7 @@ int nccl_net_ofi_sendrecv_req::test(int *done, int *size_p)
 
 	/* Process more completions unless the current request is completed */
 	if (this->state != NCCL_OFI_SENDRECV_REQ_COMPLETED) {
-		ret = sendrecv_cq_process(ep->cq.get());
+		ret = sendrecv_cq_process(*ep);
 		if (OFI_UNLIKELY(ret != 0))
 			goto exit;
 	}
@@ -954,7 +958,7 @@ int nccl_net_ofi_sendrecv_recv_comm::recv(int n, void **buffers,
 	}
 
 	/* Progress NCCL OFI */
-	ret = sendrecv_cq_process(endpoint->cq.get());
+	ret = sendrecv_cq_process(*endpoint);
 	if (OFI_UNLIKELY(ret != 0))
 		goto error;
 
@@ -1196,7 +1200,7 @@ int nccl_net_ofi_sendrecv_recv_comm::flush(int n, void **buffers,
 			 * Process completions so that you have enough
 			 * resources for issuing fi_read
 			 */
-			ret = sendrecv_cq_process(endpoint->cq.get());
+			ret = sendrecv_cq_process(*endpoint);
 			if (OFI_UNLIKELY(ret != 0))
 				goto error;
 		} else {
@@ -1476,7 +1480,7 @@ int nccl_net_ofi_sendrecv_listen_comm::accept(nccl_net_ofi_recv_comm **recv_comm
 	case COMM_CONN_REQ_PENDING:
 
 		/* Progress NCCL OFI engine so that connection is accepted */
-		ret = sendrecv_cq_process(endpoint->cq.get());
+		ret = sendrecv_cq_process(*endpoint);
 		if (OFI_UNLIKELY(ret != 0)) {
 			return ret;
 		}
@@ -1532,7 +1536,7 @@ int nccl_net_ofi_sendrecv_listen_comm::accept(nccl_net_ofi_recv_comm **recv_comm
 		 * cleanup and return receive communicator. */
 
 		/* Progress our engine to get completions */
-		ret = sendrecv_cq_process(endpoint->cq.get());
+		ret = sendrecv_cq_process(*endpoint);
 		if (OFI_UNLIKELY(ret != 0)) {
 			return ret;
 		}
@@ -1773,7 +1777,7 @@ int nccl_net_ofi_sendrecv_send_comm::send(void *data, size_t size, int tag_param
 		      this->remote_ep, this->tag, sendrecv_req_get_ofi_context(req));
 	if (OFI_UNLIKELY(rc == -FI_EAGAIN)) {
 		/* Make progress for next try */
-		ret = sendrecv_cq_process(endpoint->cq.get());
+		ret = sendrecv_cq_process(*endpoint);
 		/* Return NULL request */
 		*base_req = NULL;
 		goto error;
@@ -1989,7 +1993,7 @@ int nccl_net_ofi_sendrecv_ep_t::connect(nccl_net_ofi_conn_handle_t *handle,
 	}
 
 	/* Progress our engine to get completions */
-	ret = sendrecv_cq_process(this->cq.get());
+	ret = sendrecv_cq_process(*this);
 	if (OFI_UNLIKELY(ret != 0)) {
 		delete s_comm;
 		return ret;

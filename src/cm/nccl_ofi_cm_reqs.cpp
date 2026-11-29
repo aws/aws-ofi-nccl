@@ -14,7 +14,8 @@
 using namespace nccl_ofi_cm;
 
 
-int nccl_net_ofi_cm_context::handle_cq_entry(struct fi_cq_entry *cq_entry_base,
+int nccl_net_ofi_cm_context::handle_cq_entry([[maybe_unused]] nccl_net_ofi_ep_t &ep,
+					    struct fi_cq_entry *cq_entry_base,
 					    uint16_t rail_id)
 {
 	nccl_ofi_cm_req *req = cpp_container_of(this, &nccl_ofi_cm_req::ctx);
@@ -22,7 +23,8 @@ int nccl_net_ofi_cm_context::handle_cq_entry(struct fi_cq_entry *cq_entry_base,
 	return req->handle_completion();
 }
 
-int nccl_net_ofi_cm_context::handle_error_entry(struct fid_cq *cq,
+int nccl_net_ofi_cm_context::handle_error_entry([[maybe_unused]] nccl_net_ofi_ep_t &ep,
+						struct fid_cq *cq,
 						struct fi_cq_err_entry *err_entry,
 						uint16_t rail_id)
 {

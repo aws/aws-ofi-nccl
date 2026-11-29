@@ -156,43 +156,6 @@ public:
 	uint64_t mr_key;
 };
 
-/**
- * Base class enclosing the context parameter we pass to every Libfabric
- * operation. Derived classes implement the completion callbacks for each
- * protocol (RDMA, SendRecv, CM).
- */
-class nccl_net_ofi_context {
-public:
-	virtual ~nccl_net_ofi_context() = default;
-
-	/**
-	 * Callback to be invoked upon completion of the request
-	 *
-	 * @param cq_entry: cq entry from Libfabric
-	 * @param rail_id: the rail on which the cq entry arrived.
-	 * 		   Ignored in SENDRECV protocol
-	 */
-	virtual int handle_cq_entry(struct fi_cq_entry *cq_entry, uint16_t rail_id) = 0;
-
-	/**
-	 * Callback to be invoked upon completion-with-error of the request
-	 *
-	 * @param cq: Libfabric completion queue
-	 * @param err_entry: err entry from Libfabric
-	 * @param rail_id: the rail on which the cq err entry arrived.
-	 * 		   Ignored in SENDRECV protocol
-	 */
-	virtual int handle_error_entry(struct fid_cq *cq,
-				       struct fi_cq_err_entry *err_entry,
-				       uint16_t rail_id) = 0;
-
-	/**
-	 * Libfabric context object. A pointer to this context is passed to all
-	 * Libfabric operations
-	 */
-	struct fi_context2 ofi_ctx;
-};
-
 /* Various stages of connection establishment */
 typedef enum nccl_ofi_comm_stage {
 	COMM_CREATE_START = 0,
@@ -668,6 +631,48 @@ protected:
 	 * Holds a shared_ptr to keep the domain alive as long as
 	 * this endpoint exists. */
 	std::shared_ptr<nccl_net_ofi_domain_t> domain;
+};
+
+/**
+ * Base class enclosing the context parameter we pass to every Libfabric
+ * operation. Derived classes implement the completion callbacks for each
+ * protocol (RDMA, SendRecv, CM).
+ */
+class nccl_net_ofi_context {
+public:
+	virtual ~nccl_net_ofi_context() = default;
+
+	/**
+	 * Callback to be invoked upon completion of the request
+	 *
+	 * @param ep: the endpoint whose CQ is being polled. The caller
+	 * 	      holds its ep_lock.
+	 * @param cq_entry: cq entry from Libfabric
+	 * @param rail_id: the rail on which the cq entry arrived.
+	 * 		   Ignored in SENDRECV protocol
+	 */
+	virtual int handle_cq_entry(nccl_net_ofi_ep_t &ep, struct fi_cq_entry *cq_entry,
+				    uint16_t rail_id) REQUIRES(ep.ep_lock) = 0;
+
+	/**
+	 * Callback to be invoked upon completion-with-error of the request
+	 *
+	 * @param ep: the endpoint whose CQ is being polled. The caller
+	 * 	      holds its ep_lock.
+	 * @param cq: Libfabric completion queue
+	 * @param err_entry: err entry from Libfabric
+	 * @param rail_id: the rail on which the cq err entry arrived.
+	 * 		   Ignored in SENDRECV protocol
+	 */
+	virtual int handle_error_entry(nccl_net_ofi_ep_t &ep, struct fid_cq *cq,
+				       struct fi_cq_err_entry *err_entry,
+				       uint16_t rail_id) REQUIRES(ep.ep_lock) = 0;
+
+	/**
+	 * Libfabric context object. A pointer to this context is passed to all
+	 * Libfabric operations
+	 */
+	struct fi_context2 ofi_ctx;
 };
 
 enum nccl_net_ofi_comm_type_t {
