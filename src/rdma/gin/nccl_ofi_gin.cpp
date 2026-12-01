@@ -232,42 +232,60 @@ int nccl_ofi_rdma_gin_listen_comm::connect(nccl_net_ofi_conn_handle_t *handles[]
 	   GIN owns this association; the net endpoint does not know about GIN. */
 	std::shared_ptr<nccl_ofi_gin_resources> resources = gin_resources_registry().get(ep);
 
-	nccl_ofi_rdma_gin_put_comm *gin_comm =
-		new nccl_ofi_rdma_gin_put_comm(resources, rank, nranks, std::move(s_comm),
-					       std::move(r_comm), abort);
+	std::unique_ptr<nccl_ofi_rdma_gin_put_comm> gin_comm(new nccl_ofi_rdma_gin_put_comm(
+		resources, rank, nranks, std::move(s_comm), std::move(r_comm), abort));
 
+	{
+		std::lock_guard scoped_ep_lock(gin_comm->get_ep_lock());
+		try {
+			ret = gin_comm->exchange_connect_info();
+		} catch (...) {
+			gin_comm->get_resources().remove_comm(gin_comm->get_local_comm_id());
+			throw;
+		}
+		if (ret != 0) {
+			/* Unlink before deleting, as closeColl() does: the destructor
+			 * leaves the comm table entry in place. */
+			gin_comm->get_resources().remove_comm(gin_comm->get_local_comm_id());
+		}
+	}
+
+	/* Destroy failed communicators after releasing ep_lock. */
+	if (ret != 0) {
+		return ret;
+	}
+
+	(*gin_comm_out) = gin_comm.release();
+	return 0;
+}
+
+int nccl_ofi_rdma_gin_put_comm::exchange_connect_info()
+{
 	std::vector<gin_connect_handle> all_handles(nranks, gin_connect_handle {});
 	gin_connect_handle &my_gin_handle = all_handles[rank];
 
-	auto &gin_ep = gin_comm->get_resources().get_ep();
-
-	std::lock_guard scoped_ep_lock(gin_ep.ep_lock);
+	auto &gin_ep = get_resources().get_ep();
+	rank_comms.resize(nranks);
 	const int num_rails = static_cast<int>(gin_ep.get_num_rails());
 
-	my_gin_handle.comm_id = gin_comm->local_comm_id;
+	my_gin_handle.comm_id = local_comm_id;
 	my_gin_handle.num_rails = num_rails;
 	for (int i = 0; i < num_rails; ++i) {
 		set_rail_address(gin_ep.get_rail(i), my_gin_handle.ep_names[i]);
 	}
 
-	gin_comm->rank_comms.resize(nranks);
-
 	/* Pre-allocate rank_map vectors for direct fi_addr_t indexing.
 	 * UINT32_MAX serves as "not populated" sentinel. */
 	for (int r = 0; r < num_rails; ++r) {
-		gin_comm->rank_map[r].assign(nranks, UINT32_MAX);
+		rank_map[r].assign(nranks, UINT32_MAX);
 	}
 
 	/**
 	 * Exchange connection metadata with all ranks using bootstrap ring
 	 */
-	ret = gin_comm->ag_comm.all_gather(all_handles.data(), sizeof(gin_connect_handle));
+	int ret = ag_comm.all_gather(all_handles.data(), sizeof(gin_connect_handle), nullptr);
 	if (ret != 0) {
 		NCCL_OFI_WARN("Failed to exchange connect metadata: %d", ret);
-		/* Unlink before deleting, as closeColl() does: the destructor
-		 * leaves the comm table entry in place. */
-		gin_comm->get_resources().remove_comm(gin_comm->get_local_comm_id());
-		delete gin_comm;
 		return ret;
 	}
 
@@ -277,22 +295,21 @@ int nccl_ofi_rdma_gin_listen_comm::connect(nccl_net_ofi_conn_handle_t *handles[]
 	 */
 	for (int i = 0; i < nranks; ++i) {
 		const gin_connect_handle &gin_handle = all_handles[i];
-		nccl_ofi_gin_peer_rank_info &remote_rank_comm = gin_comm->rank_comms[i];
+		nccl_ofi_gin_peer_rank_info &remote_rank_comm = rank_comms[i];
 		remote_rank_comm.comm_id = gin_handle.comm_id;
 
 		for (int r = 0; r < num_rails; ++r) {
-			ret = rail_addr_insert(gin_ep.get_rail(r), gin_handle.ep_names[r],
+			ret = rail_addr_insert(gin_ep.get_rail(r),
+					       gin_handle.ep_names[r],
 					       static_cast<uint32_t>(i),
-					       remote_rank_comm.address[r], gin_comm->rank_map[r]);
+					       remote_rank_comm.address[r],
+					       rank_map[r]);
 			if (ret != 0) {
-				gin_comm->get_resources().remove_comm(gin_comm->get_local_comm_id());
-				delete gin_comm;
 				return ret;
 			}
 		}
 	}
 
-	(*gin_comm_out) = gin_comm;
 	return 0;
 }
 

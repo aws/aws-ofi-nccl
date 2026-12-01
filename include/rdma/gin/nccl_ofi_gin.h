@@ -530,6 +530,9 @@ public:
 				  uint16_t rail_id);
 
 private:
+	/* Publish local rail addresses and populate the peer tables. */
+	int exchange_connect_info() REQUIRES(get_ep_lock());
+
 	/* Member layout is ordered by access frequency (higher to lower). */
 	/* --- TIER 1: every iputSignal + every CQ completion --- */
 	/* Shared ownership of the endpoint's GIN resources. The resources are
