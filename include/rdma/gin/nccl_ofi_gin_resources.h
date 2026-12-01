@@ -10,6 +10,7 @@
 #include <array>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <vector>
@@ -44,8 +45,10 @@ struct nccl_ofi_gin_ep_rail_t {
 	 *   before it gets a chance to wrap the pointer (e.g. CQ/AV creation
 	 *   failure) without leaking the provider fi_info list.
 	 */
-	nccl_ofi_gin_ep_rail_t(uint16_t rail_id_, nccl_net_ofi_domain_t &domain,
-			      ofi_info_ptr &&cached_gin_info = ofi_info_ptr(nullptr));
+	nccl_ofi_gin_ep_rail_t(uint16_t rail_id_,
+			       nccl_net_ofi_domain_t &domain,
+			       size_t configured_rx_cq_size,
+			       ofi_info_ptr &&cached_gin_info);
 
 	~nccl_ofi_gin_ep_rail_t() = default;
 	nccl_ofi_gin_ep_rail_t(nccl_ofi_gin_ep_rail_t &&other) = default;
@@ -72,7 +75,8 @@ public:
 	 *
 	 * @param domain_arg: Domain object from net transport
 	 */
-	nccl_ofi_rdma_gin_ep_t(nccl_net_ofi_domain_t &domain_arg);
+	nccl_ofi_rdma_gin_ep_t(nccl_net_ofi_domain_t &domain_arg,
+		       uint32_t cq_sizing_nranks_arg);
 
 	/* Routes remote writes without a posted receive to their communicator. */
 	std::function<int(struct fi_cq_data_entry *, fi_addr_t, uint16_t)> remote_write_cb;
@@ -109,6 +113,21 @@ public:
 	{
 		return scheduler;
 	}
+
+	size_t get_configured_rx_cq_size() const
+	{
+		return configured_rx_cq_size;
+	}
+
+	size_t get_rx_cq_reserve_margin() const
+	{
+		return rx_cq_reserve_margin;
+	}
+
+	uint32_t get_cq_sizing_nranks() const
+	{
+		return cq_sizing_nranks;
+	}
 	/**
 	 * Register memory region with this endpoint
 	 *
@@ -144,6 +163,10 @@ public:
 		fi_addr_t, uint64_t, uint64_t, void *, uint64_t);
 	write_req_factory make_write_req;
 	bool get_is_cxi() const { return is_cxi; }
+	bool get_uses_posted_recv_flow() const
+	{
+		return uses_posted_recv_flow;
+	}
 
 	/**
 	 * Close Libfabric endpoint object. For non-endpoint-MR providers, this
@@ -163,11 +186,22 @@ private:
 
 	/* Cached from param at construction; avoids mutex in CQ loop */
 	size_t cq_process_max_iter;
+	size_t rx_cq_reserve_margin;
+	bool uses_posted_recv_flow = false;
 	bool is_cxi = false;
+
+	/* Requested fi_cq_attr.size for every rail's CQ, fixed at EP creation.
+	 * libfabric has no standard query for the depth actually granted, so
+	 * window math assumes this value. Later connects on the same cached
+	 * endpoint reuse it because CQs cannot be resized without rebuilding
+	 * the endpoint. */
+	size_t configured_rx_cq_size;
+	const uint32_t cq_sizing_nranks;
 
 	using process_completions_fn = int (nccl_ofi_rdma_gin_ep_t::*)(
 		struct fi_cq_data_entry *cq_entry, fi_addr_t *src_addrs, uint64_t num_cqes,
 		uint16_t rail_id);
+
 
 	/*
 	 * FI_REMOTE_WRITE completion handling diverges by provider:
@@ -282,7 +316,7 @@ class nccl_ofi_gin_resources_registry {
 public:
 	/* Return the resources for `ep`, creating them on first use. */
 	std::shared_ptr<nccl_ofi_gin_resources>
-	get(const std::shared_ptr<nccl_net_ofi_ep_t> &ep);
+	get(const std::shared_ptr<nccl_net_ofi_ep_t> &ep, uint32_t nranks);
 
 	/* Drop the slot for `ep`; called by the resources destructor. */
 	void release(nccl_net_ofi_ep_t *ep);
@@ -301,7 +335,8 @@ nccl_ofi_gin_resources_registry &gin_resources_registry();
  */
 class nccl_ofi_gin_resources {
 public:
-	nccl_ofi_gin_resources(const std::shared_ptr<nccl_net_ofi_ep_t> &ep_arg);
+	nccl_ofi_gin_resources(const std::shared_ptr<nccl_net_ofi_ep_t> &ep_arg,
+				uint32_t nranks);
 
 	~nccl_ofi_gin_resources();
 
@@ -333,7 +368,7 @@ public:
 	 * Set a GIN communicator with given comm_id in map. Throw exception if
 	 * comm_id already exists. Caller must hold ep_lock.
 	 */
-	void set_comm(uint16_t comm_id, nccl_ofi_rdma_gin_put_comm &comm)
+	void set_comm(uint16_t comm_id, nccl_ofi_rdma_gin_put_comm &comm) REQUIRES(gin_ep.ep_lock)
 	{
 		if (OFI_UNLIKELY(comm_id >= NCCL_GIN_MAX_COMMS || gin_comms[comm_id] != nullptr)) {
 			NCCL_OFI_WARN("Failed to insert duplicate comm_id %d", comm_id);
@@ -346,7 +381,7 @@ public:
 	 * Remove a GIN communicator with given comm_id from map. Throw exception if
 	 * comm_id does not exist. Caller must hold ep_lock.
 	 */
-	void remove_comm(uint16_t comm_id)
+	void remove_comm(uint16_t comm_id) REQUIRES(gin_ep.ep_lock)
 	{
 		if (OFI_UNLIKELY(comm_id >= NCCL_GIN_MAX_COMMS || gin_comms[comm_id] == nullptr)) {
 			NCCL_OFI_WARN("Failed to remove comm_id %d (not found or out of range)", comm_id);
@@ -358,6 +393,11 @@ public:
 	nccl_ofi_rdma_gin_ep_t &get_ep()
 	{
 		return gin_ep;
+	}
+
+	std::mutex &get_ep_lock() RETURN_CAPABILITY(gin_ep.ep_lock)
+	{
+		return gin_ep.ep_lock;
 	}
 
 	int get_dev() const

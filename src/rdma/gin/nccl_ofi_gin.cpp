@@ -230,7 +230,8 @@ int nccl_ofi_rdma_gin_listen_comm::connect(nccl_net_ofi_conn_handle_t *handles[]
 
 	/* Look up (or create on first use) the GIN resources for this endpoint.
 	   GIN owns this association; the net endpoint does not know about GIN. */
-	std::shared_ptr<nccl_ofi_gin_resources> resources = gin_resources_registry().get(ep);
+	std::shared_ptr<nccl_ofi_gin_resources> resources =
+		gin_resources_registry().get(ep, nranks);
 
 	std::unique_ptr<nccl_ofi_rdma_gin_put_comm> gin_comm(new nccl_ofi_rdma_gin_put_comm(
 		resources, rank, nranks, std::move(s_comm), std::move(r_comm), abort));

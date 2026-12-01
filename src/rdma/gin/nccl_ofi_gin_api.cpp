@@ -313,7 +313,7 @@ ncclResult_t nccl_ofi_gin_closeColl(void *collComm)
 		return nccl_net_ofi_retval_translate(ret);
 	}
 
-	if (endpoint_mr) {
+	if (!gin_comm->get_resources().get_ep().get_uses_posted_recv_flow()) {
 		/* Proxy threads have stopped. Keep progressing until every peer has
 		   drained its ACK requests, including ranks with no requests of their own. */
 		std::vector<char> arrived(gin_comm->get_nranks(), 0);
