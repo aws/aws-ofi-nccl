@@ -6426,6 +6426,25 @@ error:
 	return ret;
 }
 
+int nccl_net_ofi_rdma_ep_t::abort_connect(nccl_net_ofi_conn_handle_t *handle)
+{
+	save_comm_state_t *comm_state = &handle->state;
+
+	std::lock_guard lock(this->ep_lock);
+	auto *s_comm = reinterpret_cast<nccl_net_ofi_rdma_send_comm *>(comm_state->comm);
+	if (comm_state->stage == COMM_CONNECTED) {
+		NCCL_OFI_WARN("Cannot abort an already-connected send communicator");
+		return -EINVAL;
+	}
+
+	int ret = 0;
+	if (s_comm != nullptr) {
+		ret = send_comm_destroy(s_comm);
+	}
+	*comm_state = {};
+	return ret;
+}
+
 
 void nccl_net_ofi_rdma_ep_t::release_rdma_ep_resources(int dev_id)
 {
