@@ -7,8 +7,12 @@
 
 #include "rdma/fabric.h"
 
+#include "nccl_ofi_param.h"
+
 #include <stddef.h>
 #include <stdint.h>
+
+#include <algorithm>
 
 /**
  * Forward-declarations of GIN types
@@ -17,7 +21,6 @@ class nccl_ofi_gin_mr_handle_t;
 class nccl_ofi_rdma_gin_put_comm;
 class nccl_ofi_gin_resources;
 struct nccl_ofi_gin_ep_rail_t;
-
 /**
  * Message types for GIN sends (metadata and ACK messages).
  */
@@ -96,17 +99,30 @@ static_assert((1ULL << GIN_RX_CONSUMED_BITS) == 2ULL * (GIN_IMM_SEQ_MASK + 1),
 	      "GIN_RX_CONSUMED_BITS must give exactly 2x the seq window for "
 	      "wrap-safe forward-delta comparison between TX/RX cursors");
 
-/* Once the sender's outstanding window is at GIN_ACK_REQ_THRESHOLD, only
-   request a standalone ACK every GIN_ACK_INTERVAL ops. Without this
-   throttle, every iputSignal above the threshold would request an ACK,
-   producing an ACK storm rather than the slow drip the receiver needs
-   to drain the bitset. */
+/* Once outstanding reaches GIN_ACK_REQ_THRESHOLD, GIN_ACK_INTERVAL controls
+   the spacing of standalone ACK requests. The preparatory writedata-routed
+   calculations below use a dynamic interval capped by this value. Without
+   throttling, every operation above the threshold would request an ACK. */
 #define GIN_ACK_INTERVAL  64
 
 /* Max consecutive iputSignal ops coalesced onto one pinned rail before the pin
  * rotates to the next rail (so no single rail is pinned indefinitely). The
  * boundary op drops FI_MORE to flush the rail, then the pin advances. */
 #define GIN_REQS_PER_DOORBELL 16
+
+/* Worst-case receiver CQ footprint of one logical iputSignal op: one
+   CQ entry for the metadata fi_send and one for the data write-immediate.
+   Flow-control grants must budget for both to avoid many-to-one CQ overrun. */
+#define GIN_RX_CQ_ENTRIES_PER_PUT_SIGNAL 2
+/* Auto-sized GIN CQs aim to preserve a modest triple-digit worst-case
+   granted window at scale. 128 is large enough to avoid near-serial
+   progress at O(1 / nranks) fan-in, without immediately forcing multi-
+   million-entry CQs on 1K-rank jobs. */
+#define GIN_TARGET_GRANTED_WINDOW       128
+/* Cap only the automatic CQ growth. Explicit OFI_NCCL_CQ_SIZE remains a
+   floor/override and may still exceed this if an operator requests it. */
+#define GIN_AUTO_CQ_SIZE_MAX            (1U << 20)
+
 static_assert(GIN_ACK_INTERVAL <= (GIN_IMM_SEQ_MASK >> 1),
 	      "GIN_ACK_INTERVAL must be much smaller than the seq window so "
 	      "ack-request hysteresis does not delay drain past wrap");
@@ -160,7 +176,20 @@ struct nccl_net_ofi_gin_signal_metadata_msg_t {
 static_assert(sizeof(nccl_net_ofi_gin_signal_metadata_msg_t) == 32,
 	     "nccl_net_ofi_gin_signal_metadata_msg_t must be exactly 32 bytes for inline send");
 
+/* Wide enough to grant the full sequence window (see static_assert below). */
 #define GIN_ACK_MSG_GRANTED_WINDOW_BITS 14
+/*
+ * Software budget for writedata operations outstanding at one CXI target.
+ * Each can hold a target event-queue entry until the receiver progresses.
+ * With OFI_NCCL_CQ_SIZE=4096, CXI's default 50% EQ-fill threshold is at least
+ * about 2048 entries; 384 keeps aggregate writes under 20% of that, leaving
+ * the rest for control traffic and other provider events. Unbounded 8-rank
+ * runs with target progress paused overran the threshold. This is planning
+ * headroom, not a provider-reported capacity.
+ */
+#define GIN_CXI_EQ_EVENT_BUDGET 384
+#define GIN_CXI_PAIR_DOORBELL_MIN (64 * 1024)
+#define GIN_ACK_GRANT_MAX ((1U << GIN_ACK_MSG_GRANTED_WINDOW_BITS) - 1)
 #define GIN_ACK_MSG_RESERVED_BITS \
 	(64 - GIN_MSG_TYPE_BITS - GIN_IMM_COMM_BITS - GIN_RX_CONSUMED_BITS \
 	 - GIN_ACK_MSG_GRANTED_WINDOW_BITS)
@@ -209,10 +238,43 @@ static_assert(
 	"msg_type must be at LSB of gin_ack_msg_t");
 #endif
 
-/* Sender requests an ACK once the outstanding window is at least half full
-   (i.e. tx_head - tx_tail >= GIN_ACK_REQ_THRESHOLD). The receiver answers
-   via a standalone ACK packet carrying its rx_consumed cursor. */
+/* Base half-window ACK-request threshold. The preparatory grant calculations
+   below clamp the threshold against the receiver-granted window. */
 #define GIN_ACK_REQ_THRESHOLD ((GIN_IMM_SEQ_MASK + 1) / 2)
+
+static inline uint32_t gin_cxi_eq_get_window_limit(uint32_t nranks)
+{
+	const uint32_t peers = nranks > 1 ? nranks - 1 : 0;
+	if (peers == 0) {
+		return GIN_IMM_SEQ_MASK + 1;
+	}
+	/* Leave one event per peer as guard band after dividing the budget.
+	 * Keep one operation per peer for progress; above the budget's peer
+	 * count that floor is no longer a strict aggregate event bound. */
+	const uint32_t budget_per_peer = GIN_CXI_EQ_EVENT_BUDGET / peers;
+	return std::max<uint32_t>(1, budget_per_peer > 0 ? budget_per_peer - 1 : 0);
+}
+
+static_assert(GIN_TARGET_GRANTED_WINDOW <= GIN_ACK_GRANT_MAX,
+	      "GIN auto-sized target window must fit in the ACK grant field");
+
+/* Helpers for the cursor ring. Cursors are uint32_t in memory but we
+   never let them advance past GIN_RX_CONSUMED_MASK, so subtraction is
+   performed under the same mask. */
+static inline uint32_t gin_cursor_inc(uint32_t c)
+{
+	return (c + 1) & GIN_RX_CONSUMED_MASK;
+}
+
+static inline uint32_t gin_cursor_delta(uint32_t lhs, uint32_t rhs)
+{
+	return (lhs - rhs) & GIN_RX_CONSUMED_MASK;
+}
+
+static inline uint32_t gin_granted_window_get_max_limit()
+{
+	return std::min<uint32_t>(GIN_IMM_SEQ_MASK + 1, GIN_ACK_GRANT_MAX);
+}
 
 /**
  * Represents per-peer-rank data associated with a collective communicator.
@@ -264,11 +326,8 @@ struct nccl_ofi_gin_peer_rank_info {
 	   an op in seq order (signal delivered upstream). */
 	uint32_t rx_consumed = 0;
 
-	/* Hysteresis counter for the sender-side ack-request gate. Once
-	   outstanding crosses GIN_ACK_REQ_THRESHOLD this counts ops; only
-	   every GIN_ACK_INTERVAL'th op flips ack_req on the wire. Without
-	   this, every op above threshold would request an ACK and we'd
-	   flood the receiver with standalone ACK packets. */
+	/* Hysteresis counter for the sender-side ack-request gate. Above the
+	   threshold, it spaces ACK requests to avoid flooding the receiver. */
 	uint32_t consecutive_puts_without_ack = 0;
 
 	/* Sequence-number tracking for close-time drain.
@@ -277,6 +336,8 @@ struct nccl_ofi_gin_peer_rank_info {
 	   closeColl waits until a standalone ACK covers this sequence. */
 	uint32_t last_ack_requested_seq = 0;
 	bool has_pending_ack_request = false;
+	/* Reserved for the receiver-granted flow policy; not yet used by TX. */
+	uint32_t current_window_limit = 1;
 
 	/**
 	 * Next-to-be-delivered sequence number, stored at target, from
@@ -285,20 +346,141 @@ struct nccl_ofi_gin_peer_rank_info {
 	 * (compared against incoming msg_seq_num bitfield).
 	 */
 	uint16_t next_delivered_signal_seq_num = 0;
+
+	/* Clear the pending ACK request once an ACK's rx_consumed covers it.
+	   Backward or duplicate cursors (older, reordered ACKs) are ignored. */
+	inline void complete_pending_ack_request(uint32_t ack_rx_consumed)
+	{
+		if (has_pending_ack_request) {
+			const uint32_t delta =
+				gin_cursor_delta(ack_rx_consumed, last_ack_requested_seq);
+			if (delta != 0 && delta <= GIN_RX_CONSUMED_HALF) {
+				has_pending_ack_request = false;
+			}
+		}
+	}
+
+	inline void fill_ack_header(uint32_t ack_rx_consumed, gin_ack_msg_t &ack) const
+	{
+		ack = {};
+		ack.msg_type = GIN_MSG_TYPE_ACK;
+		ack.ack_comm_id = static_cast<uint16_t>(comm_id);
+		ack.rx_consumed = ack_rx_consumed & GIN_RX_CONSUMED_MASK;
+	}
+
+	/* Apply a receiver-advertised grant to this sender window. A zero grant
+	   means an older/skewed peer did not advertise one; leave the window alone.
+	   Shrinking resets the ACK hysteresis counter so the next op can re-arm the
+	   ack_req gate under the smaller window. */
+	inline void apply_granted_window(uint32_t granted_window)
+	{
+		if (granted_window == 0) {
+			return;
+		}
+		const uint32_t old_limit = current_window_limit;
+		const uint32_t new_limit =
+			std::clamp<uint32_t>(granted_window, 1, gin_granted_window_get_max_limit());
+		current_window_limit = new_limit;
+		if (new_limit < old_limit) {
+			consecutive_puts_without_ack = 0;
+		}
+	}
 };
 
-/* Helpers for the cursor ring. Cursors are uint32_t in memory but we
-   never let them advance past GIN_RX_CONSUMED_MASK, so subtraction is
-   performed under the same mask. */
-static inline uint32_t gin_cursor_inc(uint32_t c)
+struct gin_cq_sizing_diagnostics {
+	size_t configured_size;
+	bool was_auto_sized;
+	bool was_auto_capped;
+	uint32_t effective_window;
+};
+
+static inline uint32_t gin_fanin_get_worst_case_peers(uint32_t nranks)
 {
-	return (c + 1) & GIN_RX_CONSUMED_MASK;
+	return std::max<uint32_t>(1, nranks - 1);
 }
 
-static inline uint32_t gin_cursor_delta(uint32_t lhs, uint32_t rhs)
+static inline size_t gin_rx_cq_get_reserve_entries(uint32_t peers, size_t reserve_margin)
 {
-	return (lhs - rhs) & GIN_RX_CONSUMED_MASK;
+	return reserve_margin +
+		static_cast<size_t>(peers) * GIN_RX_CQ_ENTRIES_PER_PUT_SIGNAL;
 }
 
+static inline size_t
+gin_target_cq_get_size(uint32_t nranks, uint32_t target_window, size_t reserve_margin)
+{
+	const uint32_t peers = gin_fanin_get_worst_case_peers(nranks);
+	return static_cast<size_t>(peers) * GIN_RX_CQ_ENTRIES_PER_PUT_SIGNAL * target_window +
+		gin_rx_cq_get_reserve_entries(peers, reserve_margin);
+}
+
+static inline uint32_t gin_worst_case_window_get_limit_with_reserve(size_t cq_size,
+								    uint32_t nranks,
+								    size_t reserve_margin,
+								    size_t ref_cnt)
+{
+	/* Grants must fit the sum of all concurrently valid peer windows, not
+	 * just the latest ACK's snapshot of active fan-in. Use the actual CQ
+	 * size configured when this endpoint/context was created: auto-sizing may
+	 * have raised it above the raw OFI_NCCL_CQ_SIZE floor to preserve a more
+	 * useful worst-case sender window at scale.
+	 *
+	 * Increase OFI_NCCL_CQ_SIZE if large communicators need
+	 * a wider steady-state grant than auto-sizing (or its cap) provides.
+	 *
+	 * ref_cnt counts live communicators sharing the same endpoint/CQ. Each
+	 * communicator gets its own one-op ACK-request escape hatch, so the shared
+	 * budget must divide the entire (window + overshoot) allowance across all
+	 * live communicators, not just the steady-state window alone. */
+	const uint32_t peers = gin_fanin_get_worst_case_peers(nranks);
+	const size_t live_comms = std::max<size_t>(1, ref_cnt);
+	const size_t per_comm_budget =
+		(cq_size > reserve_margin)
+			? (cq_size - reserve_margin) /
+				  (live_comms * peers * GIN_RX_CQ_ENTRIES_PER_PUT_SIGNAL)
+			: 0;
+	const size_t worst_case_window = (per_comm_budget > 0) ? (per_comm_budget - 1) : 0;
+	return std::clamp<uint32_t>(static_cast<uint32_t>(worst_case_window), 1,
+				     gin_granted_window_get_max_limit());
+}
+
+
+
+static inline uint32_t gin_ack_request_get_interval(uint32_t current_window_limit)
+{
+	return std::min<uint32_t>(GIN_ACK_INTERVAL,
+		std::max<uint32_t>(1, current_window_limit / 4));
+}
+
+static inline uint32_t gin_ack_request_get_threshold(uint32_t current_window_limit,
+				       uint32_t refresh_window_limit,
+				       uint32_t ack_req_interval)
+{
+	/* Window shrink must never outrun the ACK-request gate: clamp the
+	   half-window policy against both the current receiver grant and the
+	   conservative pre-ACK refresh budget so hysteresis still leaves at
+	   least one op to carry ack_req before either limit fills. Keep the
+	   safety threshold tied to the caller's scaled ACK interval so both
+	   helpers encode the same pacing assumption. */
+	uint32_t latest_safe_threshold = 1;
+	if (refresh_window_limit > (ack_req_interval + 1)) {
+		latest_safe_threshold = refresh_window_limit - ack_req_interval - 1;
+	}
+	return std::max<uint32_t>(1,
+		std::min<uint32_t>(current_window_limit / 2, latest_safe_threshold));
+}
+
+static inline gin_cq_sizing_diagnostics
+gin_cq_sizing_get_diagnostics(size_t cq_size_floor, uint32_t nranks, size_t reserve_margin)
+{
+	const size_t target_cq_size =
+		gin_target_cq_get_size(nranks, GIN_TARGET_GRANTED_WINDOW, reserve_margin);
+	const size_t auto_sized_cq = std::min<size_t>(target_cq_size, GIN_AUTO_CQ_SIZE_MAX);
+	const size_t configured_size = std::max<size_t>(cq_size_floor, auto_sized_cq);
+	return { configured_size,
+		 configured_size > cq_size_floor,
+		 target_cq_size > GIN_AUTO_CQ_SIZE_MAX && auto_sized_cq > cq_size_floor,
+		 gin_worst_case_window_get_limit_with_reserve(
+			 configured_size, nranks, reserve_margin, 1) };
+}
 
 #endif
