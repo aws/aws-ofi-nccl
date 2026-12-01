@@ -160,10 +160,11 @@ static_assert((1ULL << GIN_RX_CONSUMED_BITS) == 2ULL * (GIN_IMM_SEQ_MASK + 1),
 	      "GIN_RX_CONSUMED_BITS must give exactly 2x the seq window for "
 	      "wrap-safe forward-delta comparison between TX/RX cursors");
 
-/* Once outstanding reaches GIN_ACK_REQ_THRESHOLD, GIN_ACK_INTERVAL controls
-   the spacing of standalone ACK requests. The preparatory writedata-routed
-   calculations below use a dynamic interval capped by this value. Without
-   throttling, every operation above the threshold would request an ACK. */
+/* For posted-receive flow, GIN_ACK_INTERVAL controls the spacing of
+   standalone ACK requests once outstanding reaches GIN_ACK_REQ_THRESHOLD.
+   Writedata-routed flow derives its interval dynamically, capped by this
+   value. Without throttling, every iputSignal above the threshold would
+   request an ACK and flood the receiver. */
 #define GIN_ACK_INTERVAL  64
 
 /* Max consecutive iputSignal ops coalesced onto one pinned rail before the pin
@@ -299,8 +300,9 @@ static_assert(
 	"msg_type must be at LSB of gin_ack_msg_t");
 #endif
 
-/* Base half-window ACK-request threshold. The preparatory grant calculations
-   below clamp the threshold against the receiver-granted window. */
+/* Base half-window ACK-request threshold. Runtime code clamps this
+   against the receiver-granted window so grant shrink can never leave the
+   sender blocked below a stale fixed gate. */
 #define GIN_ACK_REQ_THRESHOLD ((GIN_IMM_SEQ_MASK + 1) / 2)
 
 static inline uint32_t gin_cxi_eq_get_window_limit(uint32_t nranks)
@@ -362,8 +364,10 @@ static inline uint32_t gin_granted_window_get_max_limit()
  *
  * Invariants:
  *   outstanding   = (tx_head - tx_tail) & GIN_RX_CONSUMED_MASK
- *   tx may send   iff outstanding < GIN_IMM_SEQ_MASK + 1
- *   ack-request   when outstanding >= GIN_ACK_REQ_THRESHOLD
+ *   tx may send   iff outstanding stays below the provider-selected
+ *                 sender window (full sequence window for posted_recv,
+ *                 receiver grant for writedata_routed)
+ *   ack-request   follows the provider-selected threshold policy
  *
  * The wire seq number is the low GIN_IMM_SEQ_BITS of tx_head.
  * The wire `rx_consumed` field is the entire receiver-side cursor
@@ -387,8 +391,10 @@ struct nccl_ofi_gin_peer_rank_info {
 	   an op in seq order (signal delivered upstream). */
 	uint32_t rx_consumed = 0;
 
-	/* Hysteresis counter for the sender-side ack-request gate. Above the
-	   threshold, it spaces ACK requests to avoid flooding the receiver. */
+	/* Hysteresis counter for the sender-side ack-request gate. Each flow
+	   policy selects its threshold and interval so it does not request an
+	   ACK on every operation above the threshold. Posted-receive providers
+	   use GIN_ACK_REQ_THRESHOLD and GIN_ACK_INTERVAL. */
 	uint32_t consecutive_puts_without_ack = 0;
 
 	/* Sequence-number tracking for close-time drain.
@@ -397,7 +403,6 @@ struct nccl_ofi_gin_peer_rank_info {
 	   closeColl waits until a standalone ACK covers this sequence. */
 	uint32_t last_ack_requested_seq = 0;
 	bool has_pending_ack_request = false;
-	/* Reserved for the receiver-granted flow policy; not yet used by TX. */
 	uint32_t current_window_limit = 1;
 
 	/**

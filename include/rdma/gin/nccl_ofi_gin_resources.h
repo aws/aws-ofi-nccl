@@ -163,12 +163,13 @@ public:
 		fi_addr_t, uint64_t, uint64_t, void *, uint64_t);
 	write_req_factory make_write_req;
 	bool get_is_cxi() const { return is_cxi; }
-	std::unique_ptr<gin_flow_policy> make_flow_policy(nccl_ofi_gin_resources &resources,
-					      uint32_t nranks) const;
 	bool get_uses_posted_recv_flow() const
 	{
 		return uses_posted_recv_flow;
 	}
+
+	std::unique_ptr<gin_flow_policy> make_flow_policy(nccl_ofi_gin_resources &resources,
+					      uint32_t nranks) const;
 
 	/**
 	 * Close Libfabric endpoint object. For non-endpoint-MR providers, this
@@ -402,12 +403,15 @@ public:
 		return gin_ep.ep_lock;
 	}
 
-	uint32_t get_shared_cq_window_limit(uint32_t nranks) const REQUIRES(gin_ep.ep_lock);
-
 	int get_dev() const
 	{
 		return dev;
 	}
+
+	/* Caller holds the resources registry lock. */
+	void maybe_warn_cq_sizing_mismatch(uint32_t requested_nranks);
+
+	uint32_t get_shared_cq_window_limit(uint32_t nranks) const REQUIRES(gin_ep.ep_lock);
 
 	size_t alloc_comm_id()
 	{
@@ -504,6 +508,17 @@ public:
 	 */
 	int progress();
 
+	/**
+	 * Called when a new communicator is associated with this resource object.
+	 * Caller must hold ep_lock.
+	 */
+	void increment_ref_cnt() REQUIRES(gin_ep.ep_lock);
+
+	/**
+	 * Called when an associated communicator is closed. Caller must hold ep_lock.
+	 */
+	void release() REQUIRES(gin_ep.ep_lock);
+
 private:
 	void init_flush_buffers(uint16_t num_rails);
 
@@ -554,6 +569,11 @@ private:
 
 	/* Number of associated comms */
 	size_t ref_cnt = 0;
+
+	/* Only accessed from the registry, under its lock. */
+	bool cq_sizing_mismatch_warned = false;
+
+	void refresh_shared_cq_window_limits() REQUIRES(gin_ep.ep_lock);
 
 	/* === Self-contained lookup — 8KB array at end to avoid pushing
 	   other hot members apart === */

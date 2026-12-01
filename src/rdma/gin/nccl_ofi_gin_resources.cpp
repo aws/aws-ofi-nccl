@@ -14,6 +14,7 @@
 #include "nccl_ofi_assert.h"
 #include <cinttypes>
 #include <cstdlib>
+#include <thread>
 #if HAVE_CUDA
 #include "nccl_ofi_cuda.h"
 #endif
@@ -714,6 +715,57 @@ uint32_t nccl_ofi_gin_resources::get_shared_cq_window_limit(uint32_t nranks) con
 	return gin_worst_case_window_get_limit_with_reserve(
 		gin_ep.get_configured_rx_cq_size(), nranks,
 		gin_ep.get_rx_cq_reserve_margin(), ref_cnt);
+}
+
+void nccl_ofi_gin_resources::increment_ref_cnt()
+{
+	this->ref_cnt++;
+	refresh_shared_cq_window_limits();
+}
+
+void nccl_ofi_gin_resources::release()
+{
+	assert_always(this->ref_cnt > 0);
+	this->ref_cnt--;
+	refresh_shared_cq_window_limits();
+}
+
+void nccl_ofi_gin_resources::refresh_shared_cq_window_limits()
+{
+	/* ep_lock serializes communicator membership changes and window updates
+	 * with TX flow-control checks and CQ progress on the shared endpoint. */
+	if (gin_ep.get_uses_posted_recv_flow()) {
+		return;
+	}
+	for (auto *comm : gin_comms) {
+		if (comm != nullptr) {
+			comm->assert_ep_lock_held(gin_ep.ep_lock);
+			comm->update_shared_cq_window_limit(
+				get_shared_cq_window_limit(comm->get_nranks()));
+		}
+	}
+}
+
+void nccl_ofi_gin_resources::maybe_warn_cq_sizing_mismatch(uint32_t requested_nranks)
+{
+	/* The static CQ budget on gin_worst_case_window_limit() is still computed
+	 * once for the CQ owned by this cached endpoint, but writedata-routed
+	 * communicators now divide that allowance by ref_cnt whenever they derive
+	 * a per-comm sender window. This warning therefore only needs to describe
+	 * nranks mismatches across reused communicators, not a multi-comm gap. */
+	if (requested_nranks == gin_ep.get_cq_sizing_nranks()) {
+		return;
+	}
+
+	if (!cq_sizing_mismatch_warned) {
+		cq_sizing_mismatch_warned = true;
+		NCCL_OFI_INFO(NCCL_NET,
+			      "GIN RX CQ already sized for nranks=%u (CQ entries=%zu); "
+			      "later connect() requested nranks=%u and reuses the "
+			      "existing CQ because live CQ resize is unsupported",
+			      gin_ep.get_cq_sizing_nranks(), gin_ep.get_configured_rx_cq_size(),
+			      requested_nranks);
+	}
 }
 
 void nccl_ofi_gin_resources::init_flush_buffers(uint16_t num_rails)

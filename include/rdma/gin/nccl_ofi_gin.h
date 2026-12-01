@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <type_traits>
@@ -63,6 +64,29 @@ public:
 	int connect(nccl_net_ofi_conn_handle_t *handles[], int nranks, int rank,
 		    nccl_ofi_gin_put_comm_t **gin_comm_out,
 		    nccl_ofi_gin_abort_token abort) override;
+};
+
+/**
+ * Resource releaser for shared GIN resources.
+ */
+struct nccl_ofi_gin_resource_releaser {
+	explicit nccl_ofi_gin_resource_releaser(nccl_ofi_gin_resources &resources_arg)
+		: resources(resources_arg)
+	{
+	}
+
+	void activate() { active = true; }
+
+	~nccl_ofi_gin_resource_releaser()
+	{
+		if (active) {
+			std::lock_guard lock(resources.get_ep().ep_lock);
+			resources.release();
+		}
+	}
+
+	nccl_ofi_gin_resources &resources;
+	bool active = false;
 };
 
 /**
@@ -328,9 +352,17 @@ public:
 		return *resources_sp;
 	}
 
-	std::mutex &get_ep_lock() RETURN_CAPABILITY(get_resources().get_ep().ep_lock)
+	std::mutex &get_ep_lock() RETURN_CAPABILITY(get_resources().get_ep_lock())
 	{
-		return get_resources().get_ep().ep_lock;
+		return get_resources().get_ep_lock();
+	}
+
+	/* For a comm reached through its resources' comm table: TSA cannot
+	 * prove that the comm's ep_lock is the lock the caller holds, so check
+	 * the identity at runtime. */
+	void assert_ep_lock_held(const std::mutex &held) ASSERT_CAPABILITY(get_ep_lock())
+	{
+		assert_always(&held == &get_resources().get_ep_lock());
 	}
 
 	uint32_t get_local_comm_id() const
@@ -439,16 +471,20 @@ public:
 		}
 	}
 
+	void update_shared_cq_window_limit(uint32_t new_limit) REQUIRES(get_ep_lock())
+	{
+		flow_ctx.conservative_refresh_window = new_limit;
+		for (auto &rank_comm : rank_comms) {
+			if (rank_comm.current_window_limit > new_limit) {
+				rank_comm.current_window_limit = new_limit;
+				rank_comm.consecutive_puts_without_ack = 0;
+			}
+		}
+	}
+
 	/* Wait for any outstanding requests as necessary. Should be called before
 	   the GIN comm is destructed. Acquires/releases ep_lock internally. */
 	int await_pending_requests() EXCLUDES(get_ep_lock()) override;
-
-	/**
-	 * Spin-wait until the per-peer outstanding window has at least one free
-	 * slot. Drives CQ progress and gdrcopy drain each iteration so that
-	 * ACKs from the receiver advance tx_tail.
-	 */
-	int await_tx_window(nccl_ofi_gin_peer_rank_info &rank_comm) EXCLUDES(get_ep_lock());
 
 	/**
 	 * iputSignal API. Transfers some user data (determined by memory registrations
@@ -535,14 +571,15 @@ private:
 
 	/* Member layout is ordered by access frequency (higher to lower). */
 	/* --- TIER 1: every iputSignal + every CQ completion --- */
-	/* Shared ownership of the endpoint's GIN resources. The resources are
-	   destroyed once the last comm on the endpoint drops this reference;
-	   the GIN resources registry (see gin_resources_registry) then drops its slot
-	   for that endpoint. Declared first so it is destroyed last, after the
-	   members below whose destructors need the resources/endpoint alive.
-	   Access via get_resources(); the shared_ptr deref is free under
-	   optimization, so there is no separate reference member to keep in sync. */
+	/* Shared ownership of the endpoint's GIN resources. The registry holds
+	   a weak reference; shared owners keep the resources alive. Declared first
+	   so it is destroyed last, after resource_releaser and other members whose
+	   destructors need the resources and endpoint alive. Access via
+	   get_resources() rather than keeping a separate reference in sync. */
 	std::shared_ptr<nccl_ofi_gin_resources> resources_sp;
+	nccl_ofi_gin_resource_releaser resource_releaser;
+	std::unique_ptr<gin_flow_policy> flow_policy;
+	gin_flow_context flow_ctx;
 
 	/* Remote comm info book */
 	std::vector<nccl_ofi_gin_peer_rank_info> rank_comms;
@@ -614,16 +651,16 @@ private:
 	/* --- Private methods --- */
 
 	/**
-	 * Send a standalone ACK via fi_send to the peer carrying our
-	 * receiver-side rx_consumed cursor. Sender uses this to advance its
-	 * tx_tail and free up window slots.
+	 * Send a standalone ACK via fi_send to the peer carrying the
+	 * endpoint-selected ACK payload prepared for the active provider mode.
+	 * Its rx_consumed cursor lets the sender advance tx_tail and free window
+	 * slots.
 	 *
-	 * @param gin_comm communicator to send the ACK on
 	 * @param peer_rank rank to send the acknowledgement to
-	 * @param rx_consumed receiver's rx_consumed cursor at this moment
+	 * @param ack_msg prepared ACK payload
 	 */
-	int send_ack(nccl_ofi_rdma_gin_put_comm &gin_comm, uint32_t peer_rank,
-		     uint32_t rx_consumed) REQUIRES(get_ep_lock());
+	int send_ack(uint32_t peer_rank, const gin_ack_msg_t &ack_msg)
+		REQUIRES(get_ep_lock());
 
 	/* Update the pinned-rail state after an op posted on `rail_id`:
 	   - deferring: this op kept its doorbell (FI_MORE); hold the rail and
