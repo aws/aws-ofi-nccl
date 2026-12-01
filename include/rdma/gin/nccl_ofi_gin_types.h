@@ -7,12 +7,15 @@
 
 #include "rdma/fabric.h"
 
+#include "nccl_ofi_assert.h"
 #include "nccl_ofi_param.h"
 
 #include <stddef.h>
 #include <stdint.h>
 
 #include <algorithm>
+#include <mutex>
+#include <thread>
 
 /**
  * Forward-declarations of GIN types
@@ -21,6 +24,64 @@ class nccl_ofi_gin_mr_handle_t;
 class nccl_ofi_rdma_gin_put_comm;
 class nccl_ofi_gin_resources;
 struct nccl_ofi_gin_ep_rail_t;
+struct nccl_ofi_gin_peer_rank_info;
+struct gin_ack_msg_t;
+
+struct gin_tx_flow_decision {
+	bool request_ack = false;
+};
+
+/**
+ * Cached bundle of comm-level state a gin_flow_policy needs
+ */
+struct gin_flow_context {
+	uint32_t conservative_refresh_window = 0;
+	/* Drains this endpoint's CQ + gdrcopy done-queue under the ep lock.
+	 * Bound to a free function that only touches the comm's already-public
+	 * interface (get_ep_lock()/get_resources()/drain_gdrcopy_done_queue()),
+	 * so handing this callable to the policy grants "make progress" without
+	 * granting lock or internals access. Returns 0 or -errno. */
+	nccl_ofi_rdma_gin_put_comm *progress_comm = nullptr;
+	int (*progress_fn)(nccl_ofi_rdma_gin_put_comm &) = nullptr;
+
+	/* Let other communicators use the endpoint while this TX waits. The
+	 * callback takes ep_lock itself; reacquire before reading peer state. */
+	int progress(std::unique_lock<std::mutex> &ep_lock) const
+	{
+		assert_always(progress_fn != nullptr);
+		assert_always(ep_lock.owns_lock());
+		ep_lock.unlock();
+		int ret = progress_fn(*progress_comm);
+		std::this_thread::yield();
+		ep_lock.lock();
+		return ret;
+	}
+};
+
+/**
+ * Provider-specific flow-control policy, owned by the comm (one instance per
+ * comm, selected once at construction from the endpoint's negotiated mode).
+ * comm's header.
+ */
+class gin_flow_policy {
+public:
+	virtual ~gin_flow_policy() = default;
+
+	virtual void init_peer(nccl_ofi_gin_peer_rank_info &peer, uint32_t nranks) = 0;
+
+	/* Caller holds ep_lock; waits temporarily release it via ctx.progress(). */
+	virtual int prepare_tx(nccl_ofi_gin_peer_rank_info &peer,
+			      gin_tx_flow_decision &decision,
+			      gin_flow_context &ctx,
+			      std::unique_lock<std::mutex> &ep_lock) = 0;
+
+	virtual void prepare_ack(const nccl_ofi_gin_peer_rank_info &peer,
+				uint32_t rx_consumed, gin_ack_msg_t &ack) = 0;
+
+	virtual void process_ack(nccl_ofi_gin_peer_rank_info &peer,
+			 const gin_ack_msg_t &ack) = 0;
+};
+
 /**
  * Message types for GIN sends (metadata and ACK messages).
  */

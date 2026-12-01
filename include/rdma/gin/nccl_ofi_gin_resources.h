@@ -163,6 +163,8 @@ public:
 		fi_addr_t, uint64_t, uint64_t, void *, uint64_t);
 	write_req_factory make_write_req;
 	bool get_is_cxi() const { return is_cxi; }
+	std::unique_ptr<gin_flow_policy> make_flow_policy(nccl_ofi_gin_resources &resources,
+					      uint32_t nranks) const;
 	bool get_uses_posted_recv_flow() const
 	{
 		return uses_posted_recv_flow;
@@ -400,6 +402,8 @@ public:
 		return gin_ep.ep_lock;
 	}
 
+	uint32_t get_shared_cq_window_limit(uint32_t nranks) const REQUIRES(gin_ep.ep_lock);
+
 	int get_dev() const
 	{
 		return dev;
@@ -547,6 +551,9 @@ private:
 
 	/* === Tier 3 — accessed only at connect/disconnect time === */
 	nccl_ofi_idpool_t comm_id_pool;
+
+	/* Number of associated comms */
+	size_t ref_cnt = 0;
 
 	/* === Self-contained lookup — 8KB array at end to avoid pushing
 	   other hot members apart === */

@@ -8,6 +8,8 @@
 #include "rdma/gin/nccl_ofi_gin.h"
 #include "rdma/gin/nccl_ofi_gin_reqs.h"
 #include "rdma/gin/nccl_ofi_gin_gdaki.h"
+#include "rdma/gin/nccl_ofi_gin_flow_posted_recv.h"
+#include "rdma/gin/nccl_ofi_gin_flow_writedata_routed.h"
 
 #include "nccl_ofi_assert.h"
 #include <cinttypes>
@@ -151,6 +153,15 @@ nccl_ofi_rdma_gin_ep_t::~nccl_ofi_rdma_gin_ep_t()
 		delete scheduler;
 		scheduler = nullptr;
 	}
+}
+
+std::unique_ptr<gin_flow_policy> nccl_ofi_rdma_gin_ep_t::make_flow_policy(
+	nccl_ofi_gin_resources &resources, uint32_t nranks) const
+{
+	if (uses_posted_recv_flow) {
+		return std::make_unique<gin_flow_posted_recv>();
+	}
+	return std::make_unique<gin_flow_writedata_routed>(resources, nranks, is_cxi);
 }
 
 int nccl_ofi_rdma_gin_ep_t::dispatch_via_op_context(struct fi_cq_data_entry *cq_entry,
@@ -696,6 +707,13 @@ nccl_ofi_gin_resources::nccl_ofi_gin_resources(const std::shared_ptr<nccl_net_of
 		auto &comm = get_comm(GIN_IMM_GET_COMM_ID(entry->data));
 		return comm.handle_signal_write_completion(entry, src, rail);
 	};
+}
+
+uint32_t nccl_ofi_gin_resources::get_shared_cq_window_limit(uint32_t nranks) const
+{
+	return gin_worst_case_window_get_limit_with_reserve(
+		gin_ep.get_configured_rx_cq_size(), nranks,
+		gin_ep.get_rx_cq_reserve_margin(), ref_cnt);
 }
 
 void nccl_ofi_gin_resources::init_flush_buffers(uint16_t num_rails)
