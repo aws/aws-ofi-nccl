@@ -180,15 +180,31 @@ int main(int argc, char *argv[])
 		handles_ptrs[i] = &(handles[i]);
 	}
 
+	volatile uint32_t abortFlag = 0;
 	void *collComm = nullptr;
-	OFINCCLCHECK(
-		extRma->connect(context, handles_ptrs.data(), nranks, rank, listenComm, &collComm));
+	OFINCCLCHECK(extRma->connect(context, handles_ptrs.data(), nranks, rank, listenComm,
+				    &collComm, &abortFlag));
 	assert(collComm != nullptr);
 
-	/* Create an RMA context from the collComm */
+	/* An empty peer list is valid when a context needs no RMA connectivity. */
+	test_nccl_rma_config_t emptyConfig = {};
+	emptyConfig.nContexts = 1;
+	emptyConfig.trafficClass = -1;
+	void *emptyRmaCtx = nullptr;
+	OFINCCLCHECK(extRma->createContext(collComm, &emptyConfig, &emptyRmaCtx));
+	assert(emptyRmaCtx != nullptr);
+	OFINCCLCHECK(extRma->destroyContext(emptyRmaCtx));
+
+	/* This test communicates with every rank, so pass the full sorted peer list. */
+	std::vector<int> peers(nranks);
+	for (int i = 0; i < nranks; ++i) {
+		peers[i] = i;
+	}
 	test_nccl_rma_config_t rmaConfig = {};
 	rmaConfig.nContexts = 1;
 	rmaConfig.trafficClass = -1;
+	rmaConfig.peerArray = peers.data();
+	rmaConfig.peerArrayCount = nranks;
 
 	void *rmaCtx = nullptr;
 	OFINCCLCHECK(extRma->createContext(collComm, &rmaConfig, &rmaCtx));
