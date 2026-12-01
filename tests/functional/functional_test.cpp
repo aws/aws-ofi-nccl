@@ -941,6 +941,12 @@ TestSuite::~TestSuite()
 }
 
 
+test_nccl_rma_t *TestSuite::get_rma_plugin() const
+{
+	return get_rmaPlugin_symbol(net_plugin_handle);
+}
+
+
 void TestSuite::add(TestScenario *scenario)
 {
 	tests.push_back(scenario);

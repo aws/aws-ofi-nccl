@@ -33,7 +33,7 @@ CXXLINK = OMPI_CXX="$(CXX)" MPICH_CXX="$(CXX)" \
 if ENABLE_FUNC_TESTS
 noinst_HEADERS = functional_test.h
 
-bin_PROGRAMS = nccl_connection nccl_message_transfer ring inflight_close reuse_listen_comm rma rma_duplicate_mr grouped_recv gin_gdaki_misconfig_probe gin_gdaki_backend_version eager_multirecv
+bin_PROGRAMS = nccl_connection nccl_message_transfer ring inflight_close reuse_listen_comm rma rma_duplicate_mr rma_connect_abort grouped_recv gin_gdaki_misconfig_probe gin_gdaki_backend_version eager_multirecv
 
 # rma_multiseg_signal exercises the GIN host proxy on multi-segment CUDA VMM
 # memory. GIN is not supported on all CI platforms (e.g. g4dn / Turing), and
@@ -56,6 +56,7 @@ reuse_listen_comm_SOURCES = $(base_sources) reuse_listen_comm.cpp
 rma_SOURCES = $(base_sources) rma.cpp
 rma_multiseg_signal_SOURCES = $(base_sources) rma_multiseg_signal.cpp
 rma_duplicate_mr_SOURCES = $(base_sources) rma_duplicate_mr.cpp
+rma_connect_abort_SOURCES = $(base_sources) rma_connect_abort.cpp
 grouped_recv_SOURCES = $(base_sources) grouped_recv.cpp
 gin_gdaki_misconfig_probe_SOURCES = $(base_sources) gin_gdaki_misconfig_probe.cpp
 gin_gdaki_backend_version_SOURCES = $(base_sources) gin_gdaki_backend_version.cpp

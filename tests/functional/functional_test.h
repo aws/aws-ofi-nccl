@@ -354,6 +354,10 @@ public:
 
 	~TestSuite();
 
+	/* Resolve the optional RMA operation table while retaining ownership of
+	 * the plugin library handle in the suite. */
+	test_nccl_rma_t* get_rma_plugin() const;
+
 	void add(TestScenario* scenario);
 
 	ncclResult_t setup();
