@@ -2542,28 +2542,13 @@ int rdma_recv_req::post()
 	 * populated entries (num_recvs * 64 bytes). */
 	nccl_net_ofi_rdma_recv_comm *r_comm = this->get_recv_comm();
 	nccl_net_ofi_rdma_ep_t *ep = (nccl_net_ofi_rdma_ep_t *)r_comm->ep.get();
-	nccl_net_ofi_scheduler &scheduler = ep->scheduler;
-	uint16_t rail_id;
 	uint16_t slot = this->msg_seq_num % NCCL_OFI_CTRL_MAILBOX_SIZE;
 	size_t ctrl_msg_len = r_comm->ctrl_mailbox[slot].entries[0].num_recvs
 			      * sizeof(nccl_net_ofi_ctrl_msg_entry_t);
-	nccl_net_ofi_schedule_t *schedule = NULL;
 
-	if (ep->num_control_rails > 1) {
-		schedule = scheduler.get_schedule(ctrl_msg_len, ep->num_control_rails);
-		if (OFI_UNLIKELY(!(schedule))) {
-			return -EINVAL;
-		} else if (OFI_UNLIKELY(schedule->num_xfer_infos != 1)) {
-			NCCL_OFI_WARN(
-				"Invalid schedule for outgoing control message. Expected one rail, but got "
-				"%zu", schedule->num_xfer_infos);
-			scheduler.release_schedule(schedule);
-			return -EINVAL;
-		}
-		rail_id = schedule->rail_xfer_infos[0].rail_id;
-	} else {
-		rail_id = 0;
-	}
+	/* Advanced only on success, so a retry stays on this rail */
+	uint16_t rail_id = ep->next_ctrl_rail_id;
+	assert(rail_id < ep->num_control_rails);
 
 	void *desc = fi_mr_desc(r_comm->ctrl_mr_handle->mr_data[rail_id].get());
 	nccl_net_ofi_rdma_recv_comm_rail_t *comm_rail = r_comm->get_control_rail(rail_id);
@@ -2596,11 +2581,12 @@ int rdma_recv_req::post()
 
 	if (rc == 0) {
 		NCCL_OFI_TRACE_WRITE_CTRL_START(this->dev_id, rail_id, this->comm, this, this->msg_seq_num);
+		if (++rail_id == ep->num_control_rails) {
+			rail_id = 0;
+		}
+		ep->next_ctrl_rail_id = rail_id;
 	}
 
-	if (schedule) {
-		scheduler.release_schedule(schedule);
-	}
 	return rc;
 }
 
