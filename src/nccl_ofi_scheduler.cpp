@@ -85,7 +85,7 @@ static inline int set_schedule_by_threshold(nccl_net_ofi_threshold_scheduler *sc
 
 	assert(num_rails > 0);
 
-	if (size < scheduler->max_small_msg_size) {
+	if (size <= scheduler->max_small_msg_size) {
 		int curr_rail_id = scheduler->rr_small_counter;
 		scheduler->rr_small_counter = (scheduler->rr_small_counter + 1) % num_rails;
 
