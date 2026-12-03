@@ -782,14 +782,15 @@ NCCL_OFI_EXPORT_SYMBOL ncclRma_v15_t ncclRmaPlugin_v15 = {
 	.finalize = nccl_ofi_gin_finalize
 };
 
-/* Our signals are per-peer: a signal only means that sender's own data has
- * landed, not that other peers' writes are done. So flushesAllPutsOnAnySignal
- * is false. */
+/* RMA flush provides remote ordering: when a signal to a rank happens after
+ * a put to that rank, observing the signal guarantees the put is visible,
+ * even when the put and signal originate from different peers. Both v16 and
+ * v17 advertise this capability through the shared callback below. */
 static ncclResult_t nccl_ofi_rma_getRmaProperties_v16(void *collComm,
 						      ncclRmaProperties_v16_t *rmaProps)
 {
 	(void)collComm;
-	rmaProps->flushesAllPutsOnAnySignal = false;
+	rmaProps->flushesAllPutsOnAnySignal = true;
 	return ncclSuccess;
 }
 
