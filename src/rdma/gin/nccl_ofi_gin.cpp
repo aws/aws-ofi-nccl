@@ -14,6 +14,7 @@
 #include "nccl_ofi_gdrcopy.h"
 #include "nccl_ofi_ofiutils.h"
 #include "nccl_ofi_param.h"
+#include "nccl_ofi_rdma.h"
 #include "nccl_ofi_topo.h"
 #include "nccl_ofi_tracepoint.h"
 
@@ -204,6 +205,15 @@ int nccl_ofi_rdma_gin_listen_comm::connect(nccl_net_ofi_conn_handle_t *handles[]
 	 */
 	while (s_comm == nullptr || r_comm == nullptr) {
 		if (OFI_UNLIKELY(abort.requested())) {
+			if (s_comm == nullptr) {
+				auto *rdma_ep = static_cast<nccl_net_ofi_rdma_ep_t *>(ep.get());
+				ret = rdma_ep->abort_connect(connect_handle);
+				if (ret != 0) {
+					NCCL_OFI_WARN("gin: failed to clean up aborted bootstrap ring connect: %d",
+						      ret);
+					return ret;
+				}
+			}
 			NCCL_OFI_WARN("gin: connect() aborted establishing the bootstrap ring");
 			return -ECANCELED;
 		}

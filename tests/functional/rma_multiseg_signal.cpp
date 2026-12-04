@@ -270,13 +270,19 @@ int main(int argc, char *argv[])
 	}
 
 	void *collComm = nullptr;
-	OFINCCLCHECK(
-		extRma->connect(context, handles_ptrs.data(), nranks, rank, listenComm, &collComm));
+	OFINCCLCHECK(extRma->connect(context, handles_ptrs.data(), nranks, rank, listenComm,
+				    &collComm, nullptr));
 	assert(collComm != nullptr);
 
+	std::vector<int> peers(nranks);
+	for (int i = 0; i < nranks; ++i) {
+		peers[i] = i;
+	}
 	test_nccl_rma_config_t rmaConfig = {};
 	rmaConfig.nContexts = 1;
 	rmaConfig.trafficClass = -1;
+	rmaConfig.peerArray = peers.data();
+	rmaConfig.peerArrayCount = nranks;
 
 	void *rmaCtx = nullptr;
 	OFINCCLCHECK(extRma->createContext(collComm, &rmaConfig, &rmaCtx));

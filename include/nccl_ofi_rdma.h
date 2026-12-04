@@ -1564,6 +1564,13 @@ public:
 		    nccl_net_ofi_send_comm **send_comm,
 		    int trafficClass) override;
 
+	/**
+	 * Destroy an incomplete send communicator left in a connection handle.
+	 * This is used when connection setup is aborted before connect() returns
+	 * ownership to its caller.
+	 */
+	int abort_connect(nccl_net_ofi_conn_handle_t *handle);
+
 	/* Returns a raw pointer for downcasting to the transport-specific
 	 * domain type. Safe because the ep holds shared_ptr<domain>,
 	 * so the domain is alive as long as the ep exists. */
