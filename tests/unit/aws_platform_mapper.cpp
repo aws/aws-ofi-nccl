@@ -78,6 +78,8 @@ static int check_gdaki_flags(void)
 	ret += check_gdaki_flag(platform_data_list, len, "p5en.48xlarge", true);
 	ret += check_gdaki_flag(platform_data_list, len, "p6-b200.48xlarge", true);
 	ret += check_gdaki_flag(platform_data_list, len, "p6-b300.48xlarge", true);
+	ret += check_gdaki_flag(platform_data_list, len, "p7-verarubin.88xlarge", true);
+	ret += check_gdaki_flag(platform_data_list, len, "p7n-verarubin.88xlarge", true);
 	/* Not opted in. */
 	ret += check_gdaki_flag(platform_data_list, len, "p5.48xlarge", false);
 	ret += check_gdaki_flag(platform_data_list, len, "p5e.48xlarge", false);
@@ -170,6 +172,8 @@ static int check_known_platforms(void)
 	ret += check_value(platform_data_list, len, "p6-b200.48xlarge", "p6-b200");
 	ret += check_value(platform_data_list, len, "p6-b300.48xlarge", "p6-b300");
 	ret += check_value(platform_data_list, len, "p6e-gb200.36xlarge", "p-series");
+	ret += check_value(platform_data_list, len, "p7-verarubin.88xlarge", "p7-verarubin");
+	ret += check_value(platform_data_list, len, "p7n-verarubin.88xlarge", "p7-verarubin");
 	ret += check_value(platform_data_list, len, "g5.48xlarge", "g5.48xlarge");
 	ret += check_value(platform_data_list, len, "g6.16xlarge", NULL);
 	ret += check_value(platform_data_list, len, "g7e.8xlarge", "g7e.8xlarge");
@@ -199,6 +203,7 @@ static TestablePlatformAWS::ec2_platform_data test_map_1[] = {
 		.gdr_required = false,
 		.default_protocol = PROTOCOL::SENDRECV,
 		.efa_hw_comp_cntr = false,
+		.default_min_stripe_size = 0,
 		.env = {},
 	},
 	{
@@ -210,6 +215,7 @@ static TestablePlatformAWS::ec2_platform_data test_map_1[] = {
 		.gdr_required = false,
 		.default_protocol = PROTOCOL::RDMA,
 		.efa_hw_comp_cntr = false,
+		.default_min_stripe_size = 0,
 		.env = {},
 	},
 };
