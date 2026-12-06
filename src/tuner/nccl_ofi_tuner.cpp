@@ -238,9 +238,78 @@ static ncclResult_t nccl_ofi_tuner_get_chunk_size(void *context,
 	return ctx->get_chunk_size_internal(ctx, collType, nBytes, algo, proto, nChannels, chunkSize);
 }
 
+/* **** V7 **** */
+
+/* hwLatencies link index for the network (NCCL: NVLINK 0, PCI 1, NET 2). */
+#define NCCL_OFI_TUNER_HW_NET 2
+
+/* p7-verarubin and p7n-verarubin, the same instance names the platform entry matches. */
+static bool is_p7_verarubin(const char *product)
+{
+	return product != nullptr &&
+	       (strncmp(product, "p7-verarubin", strlen("p7-verarubin")) == 0 ||
+		strncmp(product, "p7n-verarubin", strlen("p7n-verarubin")) == 0);
+}
+
+/*
+ * p7-verarubin, EFA between NVLink domains (more than two of them).
+ *
+ * Set NCCL's Ring network latencies for VR:
+ *  - Ring/LL and Ring/LL128: measured per-step network latency on one
+ *    channel is 19 us and 25 us.
+ *  - Ring/Simple: the per-step cost grows with the number of channels in
+ *    flight (37, 39, 70 and 130 us at 2, 4, 8 and 16 channels), so it scales
+ *    down with the instance count (floor 30 us).
+ * Bandwidth caps are left at NCCL's values.
+ */
+static void apply_p7_verarubin_constants(ncclTunerConstants_v7_t *c, size_t nNodes)
+{
+	double ring_simple = 219.5 - 6.25 * (double)nNodes;
+
+	c->hwLatencies[NCCL_OFI_TUNER_HW_NET][NCCL_ALGO_RING][NCCL_PROTO_LL] = 19.0;
+	c->hwLatencies[NCCL_OFI_TUNER_HW_NET][NCCL_ALGO_RING][NCCL_PROTO_LL128] = 25.0;
+	c->hwLatencies[NCCL_OFI_TUNER_HW_NET][NCCL_ALGO_RING][NCCL_PROTO_SIMPLE] =
+		ring_simple < 30.0 ? 30.0 : ring_simple;
+}
+
+static ncclResult_t nccl_ofi_tuner_init_v7(void** ctx, uint64_t commId, size_t nRanks, size_t nNodes,
+					    ncclDebugLogger_t logFunction,
+					    ncclNvlDomainInfo_v7_t* nvlDomainInfo,
+					    ncclTunerConstants_v7_t* constants)
+{
+	ncclResult_t ret = nccl_ofi_tuner_init(nRanks, nNodes, logFunction, ctx);
+	if (ret != ncclSuccess) {
+		return ret;
+	}
+
+	/*
+	 * NCCL reads the constants after init returns, before it builds its
+	 * cost model. Only touch communicators with more than two NVLink
+	 * domains, the regime the values were measured in.
+	 */
+	const char *product = nccl_net_ofi_get_product_name();
+	if (constants != nullptr && nNodes > 2 && is_p7_verarubin(product)) {
+		apply_p7_verarubin_constants(constants, nNodes);
+		NCCL_OFI_INFO(NCCL_INIT | NCCL_TUNING,
+			      "Tuner: applied p7-verarubin network latencies (%zu ranks, %zu nodes)",
+			      nRanks, nNodes);
+	}
+	return ret;
+}
+
 /* Tuner v6 was introduced in NCCL 2.30.3 */
 NCCL_OFI_EXPORT_SYMBOL ncclTuner_v6_t ncclTunerPlugin_v6 = {.name = "nccl_ofi_tuner",
 					   .init = nccl_ofi_tuner_init_v6,
+					   .getCollInfo = nccl_ofi_tuner_get_coll_info_v6,
+					   .finalize = nccl_ofi_tuner_finalize,
+					   .getChunkSize = nccl_ofi_tuner_get_chunk_size};
+
+/*
+ * Tuner v7 was introduced in NCCL 2.32. Its constants carry a Rubin row; the
+ * v6 adapter in NCCL drops it, so Rubin constants can only be set through v7.
+ */
+NCCL_OFI_EXPORT_SYMBOL ncclTuner_v7_t ncclTunerPlugin_v7 = {.name = "nccl_ofi_tuner",
+					   .init = nccl_ofi_tuner_init_v7,
 					   .getCollInfo = nccl_ofi_tuner_get_coll_info_v6,
 					   .finalize = nccl_ofi_tuner_finalize,
 					   .getChunkSize = nccl_ofi_tuner_get_chunk_size};
