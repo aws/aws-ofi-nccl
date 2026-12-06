@@ -52,6 +52,10 @@ protected:
 		 * Consulted by PlatformAWS::config_gdaki_domain(). Set per platform
 		 * row; false where the feature is not supported. */
 		bool efa_hw_comp_cntr;
+		/* Default for OFI_NCCL_MIN_STRIPE_SIZE on this platform, in
+		 * bytes. 0 keeps the plugin default. A user-set value takes
+		 * precedence. */
+		size_t default_min_stripe_size;
 		std::map<std::string, std::string> env;
 	};
 

@@ -98,6 +98,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.gdr_required = true,
 		.default_protocol = PROTOCOL::SENDRECV,
 		.efa_hw_comp_cntr = false,
+		.default_min_stripe_size = 0,
 		.env = {
 			{ "NCCL_BUFFSIZE", "8388608" },
 			{ "NCCL_P2P_NET_CHUNKSIZE", "524288" },
@@ -112,6 +113,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.gdr_required = true,
 		.default_protocol = PROTOCOL::SENDRECV,
 		.efa_hw_comp_cntr = false,
+		.default_min_stripe_size = 0,
 		.env = {
 			{ "NCCL_BUFFSIZE", "8388608" },
 			{ "NCCL_P2P_NET_CHUNKSIZE", "524288" },
@@ -126,6 +128,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.gdr_required = false,
 		.default_protocol = PROTOCOL::SENDRECV,
 		.efa_hw_comp_cntr = false,
+		.default_min_stripe_size = 0,
 		.env = {},
 	},
 	{
@@ -137,6 +140,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.gdr_required = false,
 		.default_protocol = PROTOCOL::SENDRECV,
 		.efa_hw_comp_cntr = false,
+		.default_min_stripe_size = 0,
 		.env = {},
 	},
 	{
@@ -148,6 +152,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.gdr_required = true,
 		.default_protocol = PROTOCOL::RDMA,
 		.efa_hw_comp_cntr = false,
+		.default_min_stripe_size = 0,
 		.env = {
 			{ "NCCL_BUFFSIZE", "8388608" },
 			{ "NCCL_P2P_NET_CHUNKSIZE", "524288" },
@@ -167,6 +172,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		/* EFA hardware completion counter (GDAKI) is supported on
 		 * P5en. */
 		.efa_hw_comp_cntr = true,
+		.default_min_stripe_size = 0,
 		/*
 		 * Note: Based on empirical testing, setting the
 		 * NCCL_NETDEVS_POLICY=max:1 gives optimal performance
@@ -191,6 +197,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.gdr_required = true,
 		.default_protocol = PROTOCOL::RDMA,
 		.efa_hw_comp_cntr = true,
+		.default_min_stripe_size = 0,
 		.env = {
 			{ "NCCL_BUFFSIZE", "8388608" },
 			{ "NCCL_P2P_NET_CHUNKSIZE", "524288" },
@@ -212,6 +219,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		/* EFA hardware completion counter (GDAKI) is supported on
 		 * P6-B300. */
 		.efa_hw_comp_cntr = true,
+		.default_min_stripe_size = 0,
 		.env = {
 			{ "NCCL_BUFFSIZE", "8388608" },
 			{ "NCCL_P2P_NET_CHUNKSIZE", "524288" },
@@ -219,6 +227,32 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 			{ "NCCL_NVLS_CHUNKSIZE", "524288" },
 			{ "NCCL_NET_FORCE_FLUSH", "0" },
 			{ "NCCL_IB_HCA", "invalid" },
+		},
+	},
+	{
+		.name = "p7-verarubin",
+		.regex = "^p7n?-verarubin.*",
+		.topology = NULL,
+		.default_dup_conns = 0,
+		.latency = 35.0,
+		.gdr_required = true,
+		.default_protocol = PROTOCOL::RDMA,
+		.efa_hw_comp_cntr = true,
+		/*
+		 * Posting WQEs is an expensive operation on this platform
+		 * (arm64 store barriers after the write-combined WQE copy), and
+		 * the bandwidth requirement is higher due to GPU bandwidth, so
+		 * raise the minimum stripe size to 512 KiB to post fewer WQEs.
+		 */
+		.default_min_stripe_size = 512 * 1024,
+		/*
+		 * Same as p-series, except no NCCL_NVLS_CHUNKSIZE, so NCCL picks
+		 * the NVLS chunk size itself (512 KiB across EFA, 128 KiB when the
+		 * whole rack is one NVLink domain).
+		 */
+		.env = {
+			{ "NCCL_BUFFSIZE", "8388608" },
+			{ "NCCL_P2P_NET_CHUNKSIZE", "524288" },
 		},
 	},
 	{
@@ -240,6 +274,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.gdr_required = true,
 		.default_protocol = PROTOCOL::RDMA,
 		.efa_hw_comp_cntr = false,
+		.default_min_stripe_size = 0,
 		.env = {
 			{ "NCCL_BUFFSIZE", "8388608" },
 			{ "NCCL_P2P_NET_CHUNKSIZE", "524288" },
@@ -257,6 +292,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.gdr_required = false,
 		.default_protocol = PROTOCOL::SENDRECV,
 		.efa_hw_comp_cntr = false,
+		.default_min_stripe_size = 0,
 		.env = {},
 	},
 	{
@@ -268,6 +304,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.gdr_required = false,
 		.default_protocol = PROTOCOL::SENDRECV,
 		.efa_hw_comp_cntr = false,
+		.default_min_stripe_size = 0,
 		.env = {
 			{ "NCCL_BUFFSIZE", "8388608" },
 			{ "NCCL_P2P_NET_CHUNKSIZE", "524288" },
@@ -282,6 +319,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.gdr_required = true,
 		.default_protocol = PROTOCOL::RDMA,
 		.efa_hw_comp_cntr = false,
+		.default_min_stripe_size = 0,
 		.env = {
 			{ "NCCL_BUFFSIZE", "8388608" },
 			{ "NCCL_P2P_NET_CHUNKSIZE", "524288" },
@@ -296,6 +334,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.gdr_required = true,
 		.default_protocol = PROTOCOL::RDMA,
 		.efa_hw_comp_cntr = false,
+		.default_min_stripe_size = 0,
 		.env = {},
 	},
 	{
@@ -307,6 +346,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.gdr_required = true,
 		.default_protocol = PROTOCOL::SENDRECV,
 		.efa_hw_comp_cntr = false,
+		.default_min_stripe_size = 0,
 		.env = {},
 	},
 };
@@ -817,6 +857,19 @@ int PlatformAWS::init(const char **provider_filter)
 	if (ofi_nccl_nic_dup_conns.get_source() == ParamSource::DEFAULT &&
 	    platform_data != NULL) {
 		ofi_nccl_nic_dup_conns.set(platform_data->default_dup_conns);
+	}
+
+	/*
+	 * Platform default for the minimum stripe size (messages smaller than
+	 * this are not split across the rails of a NIC group). A value set by
+	 * the user through OFI_NCCL_MIN_STRIPE_SIZE takes precedence; 0 in the
+	 * platform entry keeps the plugin default.
+	 */
+	if (platform_data != NULL && platform_data->default_min_stripe_size > 0 &&
+	    ofi_nccl_min_stripe_size.get_source() == ParamSource::DEFAULT) {
+		ofi_nccl_min_stripe_size.set(platform_data->default_min_stripe_size);
+		NCCL_OFI_INFO(NCCL_INIT | NCCL_NET, "Min stripe size set at %zu bytes (platform default)",
+			      (size_t)ofi_nccl_min_stripe_size.get());
 	}
 
 	if (ofi_nccl_net_latency.get_source() == ParamSource::DEFAULT) {
