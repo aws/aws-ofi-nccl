@@ -401,7 +401,7 @@ int nccl_net_ofi_rdma_device_t::get_properties(nccl_ofi_properties_t *props) con
 
 	/* Retrieve NIC properties of first rail */
 	struct fi_info *info = this->device_rails[0].info;
-	size_t num_devices = plugin_ptr->get_num_devices();
+	size_t num_devices = plugin_ptr->get_num_physical_devices();
 
 	ret = plugin_ptr->nccl_net_ofi_info_properties(info, this->dev_id, num_devices, props);
 
@@ -7219,7 +7219,7 @@ int nccl_net_ofi_rdma_plugin_t::complete_init()
 	}
 
 	/* Allocate and initialize nccl_net devices */
-	for (size_t dev_id = 0; dev_id != this->get_num_devices(); ++dev_id) {
+	for (size_t dev_id = 0; dev_id != this->get_num_physical_devices(); ++dev_id) {
 		struct fi_info *info_list;
 
 		/* Retrieve NIC info list from topology */
@@ -7284,8 +7284,8 @@ nccl_net_ofi_rdma_plugin_t::nccl_net_ofi_rdma_plugin_t(struct fi_info *provider_
 		throw std::runtime_error("rdma plugin constructor: invalid number of devices");
 	}
 
-	/* Properly resize the empty p_devs vector with the derived number of Libfabric providers */
-	this->p_devs.resize(num_devices);
+	/* Size the empty device tables with the derived number of Libfabric providers */
+	this->set_num_physical_devices(num_devices);
 
 	/* TODO: we should probably have an rdma_plugin object and put globals
 	   such as these there. */

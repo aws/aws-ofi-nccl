@@ -124,8 +124,41 @@ ncclResult_t nccl_net_ofi_devices(int *num_devices)
 		return check_return(ncclInvalidArgument);
 	}
 
-	*num_devices = plugin->get_num_devices();
+	*num_devices = plugin->get_num_total_devices();
 	return ncclSuccess;
+}
+
+
+bool nccl_net_ofi_vdevice_supported()
+{
+	return plugin != nullptr && plugin->supports_vdevices();
+}
+
+
+ncclResult_t nccl_net_ofi_make_vdevice(int *dev_id, int ndevs, const int *devs)
+{
+	if (OFI_UNLIKELY(plugin == nullptr)) {
+		NCCL_OFI_WARN("Error accessing plugin. Plugin has not been initialized yet.");
+		return check_return(ncclInvalidArgument);
+	}
+
+	if (OFI_UNLIKELY(dev_id == nullptr || devs == nullptr || ndevs < 0)) {
+		NCCL_OFI_WARN("Invalid makeVDevice arguments");
+		return check_return(ncclInvalidArgument);
+	}
+
+	int ret = 0;
+	try {
+		std::vector<int> backing_devs(devs, devs + ndevs);
+		ret = plugin->make_vdevice(backing_devs, dev_id);
+	}
+	catch (const std::exception &e) {
+		NCCL_OFI_WARN("Caught exception in plugin makeVDevice: %s", e.what());
+		ret = -EINVAL;
+	}
+
+	/* A rejected request is an expected outcome of NCCL auto-merge, so never abort on it */
+	return nccl_net_ofi_retval_translate(ret);
 }
 
 
@@ -658,7 +691,7 @@ ncclResult_t nccl_net_ofi_get_mr_key(void* mhandle, uint64_t* mr_key)
 		return check_return(ncclInvalidArgument);
 	}
 
-	if (OFI_UNLIKELY(plugin->get_num_devices() == 0)) {
+	if (OFI_UNLIKELY(plugin->get_num_physical_devices() == 0)) {
 		return check_return(ncclInvalidArgument);
 	}
 

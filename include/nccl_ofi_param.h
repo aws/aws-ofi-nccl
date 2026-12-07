@@ -316,6 +316,27 @@ OFI_NCCL_PARAM(bool, use_low_lat_tc, "USE_LOW_LATENCY_TC", true);
 OFI_NCCL_PARAM(size_t, force_num_rails, "FORCE_NUM_RAILS", 0);
 
 /*
+ * Let the SENDRECV transport set NCCL_NET_FORCE_MERGE so that NCCL fuses the
+ * NICs closest to each GPU into one virtual device.  Ignored when the user sets
+ * NCCL_NET_FORCE_MERGE or NCCL_NET_MERGE_LEVEL.
+ */
+OFI_NCCL_PARAM(bool, sendrecv_auto_fusion, "SENDRECV_AUTO_FUSION", false);
+
+/*
+ * Milliseconds a SENDRECV virtual-device close or memory deregistration waits
+ * for posted operations to drain without any progress before it invalidates
+ * the endpoint.  0 disables this limit.  The limit applies per call.
+ */
+OFI_NCCL_PARAM(size_t, sendrecv_drain_stall_ms, "SENDRECV_DRAIN_STALL_MS", 500);
+
+/*
+ * Milliseconds a SENDRECV virtual-device close or memory deregistration waits
+ * in total for posted operations to drain.  0 disables this limit.  The limit
+ * applies per call.
+ */
+OFI_NCCL_PARAM(size_t, sendrecv_drain_timeout_ms, "SENDRECV_DRAIN_TIMEOUT_MS", 5000);
+
+/*
  * Should we enable early completion in the rdma transport? The rdma transport
  * will change the default to follow the data progress model, given that early
  * completion feature is contigent on FI_PROGRESS_AUTO data progress model

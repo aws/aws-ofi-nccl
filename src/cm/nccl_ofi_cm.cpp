@@ -28,13 +28,18 @@ nccl_ofi_cm_send_connector* nccl_ofi_connection_manager::connect
 					      transport_connect_msg, conn_msg_size);
 }
 
-nccl_ofi_cm_listener::nccl_ofi_cm_listener(nccl_ofi_cm::cm_resources &_resources) :
+nccl_ofi_cm_listener::nccl_ofi_cm_listener(nccl_ofi_cm::cm_resources &_resources,
+					   uint64_t handle_flags) :
 	resources(_resources),
 	listener_id(resources.get_next_connector_id())
 {
+	assert((listener_id & NCCL_OFI_CM_HANDLE_FORMAT_FLAG) == 0);
+	assert((handle_flags & ~NCCL_OFI_CM_HANDLE_FORMAT_FLAG) == 0);
+
 	auto result = resources.callback_map.emplace
-		      (listener_id, [&](nccl_ofi_cm_conn_msg &conn_msg) {
-		ready_receiver_queue.push_back(new nccl_ofi_cm_receiver(resources, conn_msg));
+		      (listener_id, [&](nccl_ofi_cm_conn_msg &conn_msg, size_t data_size) {
+		ready_receiver_queue.push_back(new nccl_ofi_cm_receiver(resources, conn_msg,
+									data_size));
 	});
 	if (result.second == false) {
 		NCCL_OFI_WARN("Attempt to insert duplicate id");
@@ -50,7 +55,7 @@ nccl_ofi_cm_listener::nccl_ofi_cm_listener(nccl_ofi_cm::cm_resources &_resources
 		throw std::runtime_error("Failed to get EP address");
 	}
 
-	handle.comm_id = listener_id;
+	handle.comm_id = listener_id | handle_flags;
 }
 
 nccl_ofi_cm_listener::~nccl_ofi_cm_listener()
@@ -83,24 +88,32 @@ nccl_ofi_cm_receiver *nccl_ofi_cm_listener::accept()
 
 
 nccl_ofi_cm_receiver::nccl_ofi_cm_receiver(nccl_ofi_cm::cm_resources &_resources,
-					   const nccl_ofi_cm_conn_msg &conn_msg) :
+					   const nccl_ofi_cm_conn_msg &conn_msg,
+					   size_t data_size) :
 	resources(_resources),
 	dest_addr(0),
 	sender_id(conn_msg.local_id),
-	user_conn_msg_data(resources.get_conn_msg_data_size()),
+	user_conn_msg_data(data_size),
 	conn_resp_req(nullptr),
 	conn_resp_msg_sent(false),
 	conn_resp_msg_delivered(false)
 {
+	assert(data_size <= resources.get_conn_msg_data_size());
 	dest_addr = resources.ep.av_insert_address(conn_msg.conn_ep_name.addr);
 	const void *conn_msg_user_data = conn_msg.get_transport_data();
-	memcpy(user_conn_msg_data.data(), conn_msg_user_data, resources.get_conn_msg_data_size());
+	memcpy(user_conn_msg_data.data(), conn_msg_user_data, data_size);
 }
 
 
 void nccl_ofi_cm_receiver::set_conn_resp_msg_data(const void *data, size_t size)
 {
 	std::lock_guard lock(resources.cm_mutex);
+	if (size > resources.get_conn_msg_data_size()) {
+		NCCL_OFI_WARN("Connect response data of %zu bytes exceeds maximum %zu",
+			      size, resources.get_conn_msg_data_size());
+		throw std::runtime_error("connect response data too large");
+	}
+
 	/* Create the conn response message */
 	conn_resp_req = new nccl_ofi_cm::nccl_ofi_cm_send_conn_resp_req(resources, dest_addr,
 		[&] {
@@ -121,8 +134,8 @@ void nccl_ofi_cm_receiver::set_conn_resp_msg_data(const void *data, size_t size)
 	resources.ep.get_ep_address(conn_resp_msg.conn_ep_name.addr, conn_resp_msg.conn_ep_name.addr_len);
 
 	/* Copy user data after conn resp msg */
-	assert(size == resources.get_conn_msg_data_size());
 	memcpy(conn_resp_msg.get_transport_data(), data, size);
+	conn_resp_req->set_msg_size(sizeof(nccl_ofi_cm_conn_msg) + size);
 }
 
 
@@ -175,10 +188,15 @@ nccl_ofi_cm_send_connector::nccl_ofi_cm_send_connector(nccl_ofi_cm::cm_resources
 	conn_resp_msg_received(false),
 	send_connector_id(resources.get_next_connector_id())
 {
+	if (conn_msg_size > resources.get_conn_msg_data_size()) {
+		NCCL_OFI_WARN("Connect message data of %zu bytes exceeds maximum %zu",
+			      conn_msg_size, resources.get_conn_msg_data_size());
+		throw std::runtime_error("connect message data too large");
+	}
+
 	auto result = resources.callback_map.emplace(send_connector_id,
-				       [&](nccl_ofi_cm_conn_msg &conn_resp_msg) {
+				       [&](nccl_ofi_cm_conn_msg &conn_resp_msg, size_t data_size) {
 		/* Copy transport data to this object's storage */
-		size_t data_size = resources.get_conn_msg_data_size();
 		conn_resp_msg_data.resize(data_size);
 
 		const void *arg_data = conn_resp_msg.get_transport_data();
@@ -213,8 +231,8 @@ nccl_ofi_cm_send_connector::nccl_ofi_cm_send_connector(nccl_ofi_cm::cm_resources
 	resources.ep.get_ep_address(conn_msg.conn_ep_name.addr, conn_msg.conn_ep_name.addr_len);
 
 	/* Copy user data after conn resp msg */
-	assert(conn_msg_size == resources.get_conn_msg_data_size());
 	memcpy(conn_msg.get_transport_data(), transport_connect_msg, conn_msg_size);
+	send_conn_req->set_msg_size(sizeof(nccl_ofi_cm_conn_msg) + conn_msg_size);
 }
 
 nccl_ofi_cm_send_connector::~nccl_ofi_cm_send_connector()
@@ -268,8 +286,8 @@ const std::pair<void *, size_t> nccl_ofi_cm_send_connector::get_conn_resp_msg_da
 }
 
 
-nccl_ofi_cm_listener* nccl_ofi_connection_manager::listen()
+nccl_ofi_cm_listener* nccl_ofi_connection_manager::listen(uint64_t handle_flags)
 {
 	std::lock_guard lock(resources.cm_mutex);
-	return new nccl_ofi_cm_listener(resources);
+	return new nccl_ofi_cm_listener(resources, handle_flags);
 }

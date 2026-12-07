@@ -20,7 +20,9 @@ int nccl_net_ofi_cm_context::handle_cq_entry([[maybe_unused]] nccl_net_ofi_ep_t 
 {
 	nccl_ofi_cm_req *req = cpp_container_of(this, &nccl_ofi_cm_req::ctx);
 
-	return req->handle_completion();
+	/* Every CQ bound to the CM uses at least FI_CQ_FORMAT_DATA */
+	auto cq_entry = reinterpret_cast<struct fi_cq_data_entry *>(cq_entry_base);
+	return req->handle_completion(cq_entry->len);
 }
 
 int nccl_net_ofi_cm_context::handle_error_entry([[maybe_unused]] nccl_net_ofi_ep_t &ep,
@@ -82,7 +84,8 @@ nccl_ofi_cm_send_conn_req::nccl_ofi_cm_send_conn_req(cm_resources &_resources, f
 	resources(_resources),
 	send_elem(resources.buff_mgr.allocate_conn_msg()),
 	dest_addr(_dest_addr),
-	done_callback(_done_callback)
+	done_callback(_done_callback),
+	msg_size(resources.get_conn_msg_size())
 { }
 
 /**
@@ -98,11 +101,10 @@ int nccl_ofi_cm_send_conn_req::progress()
 {
 	auto conn_msg = static_cast<nccl_ofi_cm_conn_msg *>(send_elem.ptr);
 	auto mr_handle = static_cast<endpoint::mr_handle_t *>(send_elem.mr_handle);
-	return resources.ep.send(*conn_msg, resources.get_conn_msg_size(), *mr_handle,
-				 dest_addr, *this);
+	return resources.ep.send(*conn_msg, msg_size, *mr_handle, dest_addr, *this);
 }
 
-int nccl_ofi_cm_send_conn_req::handle_completion()
+int nccl_ofi_cm_send_conn_req::handle_completion(size_t len)
 {
 	std::lock_guard lock(resources.cm_mutex);
 	done_callback();
@@ -118,7 +120,8 @@ nccl_ofi_cm_send_conn_resp_req::nccl_ofi_cm_send_conn_resp_req
 	resources(_resources),
 	send_elem(resources.buff_mgr.allocate_conn_msg()),
 	dest_addr(_dest_addr),
-	done_callback(_done_callback)
+	done_callback(_done_callback),
+	msg_size(resources.get_conn_msg_size())
 {
 	/**
 	 * We use a different behavior depending on the value of
@@ -167,8 +170,7 @@ int nccl_ofi_cm_send_conn_resp_req::progress()
 {
 	auto conn_resp_msg = static_cast<nccl_ofi_cm_conn_msg *>(send_elem.ptr);
 	auto mr_handle = static_cast<endpoint::mr_handle_t *>(send_elem.mr_handle);
-	int ret = resources.ep.send(*conn_resp_msg, resources.get_conn_msg_size(), *mr_handle,
-				 dest_addr, *this);
+	int ret = resources.ep.send(*conn_resp_msg, msg_size, *mr_handle, dest_addr, *this);
 
 	if (ret == 0 && complete_immediately) {
 		/* Immediately report completion to the caller */
@@ -180,7 +182,7 @@ int nccl_ofi_cm_send_conn_resp_req::progress()
 }
 
 
-int nccl_ofi_cm_send_conn_resp_req::handle_completion()
+int nccl_ofi_cm_send_conn_resp_req::handle_completion(size_t len)
 {
 	std::lock_guard lock(resources.cm_mutex);
 	/* If needed, report completion to the caller */
@@ -194,18 +196,24 @@ int nccl_ofi_cm_send_conn_resp_req::handle_completion()
 }
 
 
-int nccl_ofi_cm_rx_req::handle_completion()
+int nccl_ofi_cm_rx_req::handle_completion(size_t len)
 {
 	std::lock_guard lock(resources.cm_mutex);
 	nccl_ofi_cm_conn_msg *conn_msg = static_cast<nccl_ofi_cm_conn_msg *>(rx_elem.ptr);
-	auto result = resources.callback_map.find(conn_msg->remote_id);
+	if (OFI_UNLIKELY(len < sizeof(nccl_ofi_cm_conn_msg) || len > resources.get_conn_msg_size())) {
+		NCCL_OFI_WARN("Received connect message of invalid size %zu", len);
+		return -EINVAL;
+	}
+
+	uint64_t id = conn_msg->remote_id & ~NCCL_OFI_CM_HANDLE_FORMAT_FLAG;
+	auto result = resources.callback_map.find(id);
 	if (result == resources.callback_map.end()) {
-		NCCL_OFI_WARN("Failed to find callback for id %lu", conn_msg->remote_id);
+		NCCL_OFI_WARN("Failed to find callback for id %lu", id);
 		return -EINVAL;
 	}
 	auto callback = result->second;
 
-	callback(*conn_msg);
+	callback(*conn_msg, len - sizeof(nccl_ofi_cm_conn_msg));
 
 	/* Repost buffer */
 	return this->progress();

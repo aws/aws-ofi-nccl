@@ -620,6 +620,13 @@ static ncclResult_t finalize_v11(void *ctx)
 }
 
 
+static ncclResult_t makeVDevice_v12(int *d, ncclNetVDeviceProps_v12_t *props);
+
+extern "C" NCCL_OFI_EXPORT_SYMBOL ncclNet_v12_t ncclNetPlugin_v12;
+static_assert(NCCL_OFI_MAX_VDEV_DEVS <= NCCL_NET_MAX_DEVS_PER_NIC_V12,
+	      "vProps cannot hold every backing device");
+
+
 static ncclResult_t init_v12(void **ctx, uint64_t commId, ncclNetCommConfig_v12_t *config,
 			     ncclDebugLogger_t logFunction, ncclProfilerCallback_t profFunction)
 {
@@ -631,7 +638,12 @@ static ncclResult_t init_v12(void **ctx, uint64_t commId, ncclNetCommConfig_v12_
 	*ctx = net_config;
 
 	if (netRefCount++ > 0) return ncclSuccess;
-	return nccl_net_ofi_init(logFunction);
+	ncclResult_t ret = nccl_net_ofi_init(logFunction);
+	if (ret == ncclSuccess) {
+		ncclNetPlugin_v12.makeVDevice =
+			nccl_net_ofi_vdevice_supported() ? makeVDevice_v12 : NULL;
+	}
+	return ret;
 }
 
 
@@ -663,8 +675,10 @@ static ncclResult_t getProperties_v12(int dev_id, ncclNetProperties_v12_t *props
 	props->maxRecvs = ofi_properties.max_group_receives;
 	props->netDeviceType = NCCL_NET_DEVICE_HOST;
 	props->netDeviceVersion = NCCL_NET_DEVICE_INVALID_VERSION;
-	props->vProps.ndevs = 1;
-	props->vProps.devs[0] = dev_id;
+	props->vProps.ndevs = ofi_properties.vdev_ndevs;
+	for (int i = 0; i < ofi_properties.vdev_ndevs; i++) {
+		props->vProps.devs[i] = ofi_properties.vdev_devs[i];
+	}
 	props->maxP2pBytes = ofi_properties.max_p2p_bytes;
 	props->maxCollBytes = ofi_properties.max_coll_bytes;
 	props->maxMultiRequestSize = 1;
@@ -672,6 +686,15 @@ static ncclResult_t getProperties_v12(int dev_id, ncclNetProperties_v12_t *props
 	props->planeId = -1;
 
 	return ncclSuccess;
+}
+
+
+static ncclResult_t makeVDevice_v12(int *d, ncclNetVDeviceProps_v12_t *props)
+{
+	if (props == NULL) {
+		return ncclInvalidArgument;
+	}
+	return nccl_net_ofi_make_vdevice(d, props->ndevs, props->devs);
 }
 
 

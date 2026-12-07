@@ -361,7 +361,7 @@ int nccl_net_ofi_create_plugin(nccl_net_ofi_plugin_t **plugin_p)
 	 * initialization. That will require changes to the Libfabric API to
 	 * provide an alternate way to query the needed properties.
 	 */
-	device = plugin->get_device(getpid() % plugin->get_num_devices());
+	device = plugin->get_device(getpid() % plugin->get_num_physical_devices());
 
 	/* get the endpoint from the default domain, domain_key = 0 */
 	ep = device->get_ep(0, nccl_net_ofi_gettid());
@@ -517,6 +517,8 @@ int nccl_net_ofi_plugin_t::nccl_net_ofi_info_properties(struct fi_info *nic_prov
 		goto error;
 	}
 	props->guid = device->guid;
+	props->vdev_ndevs = 1;
+	props->vdev_devs[0] = dev_id;
 
 	ret = set_nic_props_default(dev_id, nic_prov, props);
 	if (ret != 0) {
@@ -671,9 +673,49 @@ int nccl_net_ofi_query_provider_capabilities(const struct fi_info *selected_prov
 
 nccl_net_ofi_plugin_t::~nccl_net_ofi_plugin_t()
 {
-	for (size_t i = 0 ; i < this->get_num_devices() ; i++) {
+	for (size_t i = 0 ; i < this->get_num_virtual_devices() ; i++) {
+		delete this->v_devs[i];
+	}
+	for (size_t i = 0 ; i < this->get_num_physical_devices() ; i++) {
 		delete this->p_devs[i];
 	}
+}
+
+
+int nccl_net_ofi_plugin_t::add_vdevice(const std::vector<int> &backing_devs,
+				       const std::function<nccl_net_ofi_device_t *(int)> &construct,
+				       int *dev_id)
+{
+	std::lock_guard scoped_lock(this->v_devs_lock);
+
+	size_t num_virtual = this->num_v_devs.load(std::memory_order_relaxed);
+	size_t num_physical = this->get_num_physical_devices();
+
+	for (size_t i = 0 ; i < num_virtual ; i++) {
+		if (this->v_dev_backing[i] == backing_devs) {
+			*dev_id = static_cast<int>(num_physical + i);
+			return 0;
+		}
+	}
+
+	if (num_virtual >= this->v_devs.size()) {
+		NCCL_OFI_WARN("Virtual device table full (%zu devices)", num_virtual);
+		return -ENOSPC;
+	}
+
+	int new_id = static_cast<int>(num_physical + num_virtual);
+	nccl_net_ofi_device_t *device = construct(new_id);
+	if (device == nullptr) {
+		NCCL_OFI_WARN("Failed to construct virtual device %d", new_id);
+		return -EINVAL;
+	}
+
+	this->v_devs[num_virtual] = device;
+	this->v_dev_backing[num_virtual] = backing_devs;
+	this->num_v_devs.store(num_virtual + 1, std::memory_order_release);
+
+	*dev_id = new_id;
+	return 0;
 }
 
 

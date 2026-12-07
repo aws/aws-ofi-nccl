@@ -41,9 +41,11 @@ public:
 	/**
 	 * To be called when the request completes
 	 *
+	 * @param len: length of the completed operation, as reported in the
+	 *             completion entry
 	 * @return: 0 (success) or negative errno
 	 */
-	virtual int handle_completion() = 0;
+	virtual int handle_completion(size_t len) = 0;
 
 	/**
 	 * Post the Libfabric operation encapsulated by the request
@@ -74,7 +76,7 @@ public:
 	 */
 	virtual ~nccl_ofi_cm_rx_req();
 
-	virtual int handle_completion();
+	virtual int handle_completion(size_t len);
 	virtual int progress();
 
 private:
@@ -114,9 +116,14 @@ public:
 	};
 
 	/**
+	 * Set the number of bytes to send, including the CM header
+	 */
+	void set_msg_size(size_t size) { msg_size = size; }
+
+	/**
 	 * Called when the request completes
 	 */
-	virtual int handle_completion();
+	virtual int handle_completion(size_t len);
 
 	/**
 	 * Post the send operation
@@ -127,6 +134,7 @@ private:
 	nccl_ofi_freelist::fl_entry &send_elem;
 	fi_addr_t dest_addr;
 	std::function<void()> done_callback;
+	size_t msg_size;
 };
 
 /**
@@ -160,9 +168,14 @@ public:
 	};
 
 	/**
+	 * Set the number of bytes to send, including the CM header
+	 */
+	void set_msg_size(size_t size) { msg_size = size; }
+
+	/**
 	 * Called when the request completes
 	 */
-	virtual int handle_completion();
+	virtual int handle_completion(size_t len);
 
 	/**
 	 * Post the send operation
@@ -179,6 +192,7 @@ private:
 	nccl_ofi_freelist::fl_entry &send_elem;
 	fi_addr_t dest_addr;
 	std::function<void()> done_callback;
+	size_t msg_size;
 };
 
 }

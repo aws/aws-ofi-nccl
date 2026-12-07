@@ -8,6 +8,9 @@
 #include <unordered_map>
 #include <memory>
 #include <atomic>
+#include <functional>
+#include <mutex>
+#include <vector>
 #include <rdma/fabric.h>
 #include <rdma/fi_errno.h>
 #include <rdma/fi_domain.h>
@@ -79,6 +82,9 @@
 
 /* Initial number of entries in the MR cache of a device */
 #define NCCL_OFI_MR_CACHE_INIT_SIZE     128
+
+/* Maximum number of physical devices NCCL may fuse into one virtual device */
+#define NCCL_OFI_MAX_VDEV_DEVS	8
 
 /* Indicates if GPUDirect is supported by libfabric provider */
 enum gdr_support_level_t {GDR_UNKNOWN, GDR_SUPPORTED, GDR_UNSUPPORTED};
@@ -230,6 +236,10 @@ typedef struct nccl_ofi_properties {
 	size_t max_p2p_bytes;
 	/** Max transfer size for collective operations **/
 	size_t max_coll_bytes;
+	/** Number of physical devices backing this device (1 for a physical device) **/
+	int vdev_ndevs;
+	/** Physical device IDs backing this device **/
+	int vdev_devs[NCCL_OFI_MAX_VDEV_DEVS];
 } nccl_ofi_properties_t;
 
 /**
@@ -788,8 +798,9 @@ public:
 	 *
 	 * Construct a nccl_net_ofi_plugin object with an empty p_devs device vector.  This is
 	 * expected to be called from the transport-specific RDMA plugin creation function, which
-	 * is called from nccl_net_ofi_create_plugin() and should properly resize the p_devs vector
-	 * to the number of devices derived from the created topology.
+	 * is called from nccl_net_ofi_create_plugin() and should call
+	 * set_num_physical_devices() with the number of devices derived from the created
+	 * topology.
 	 */
 	nccl_net_ofi_plugin_t(const nccl_ofi_topo_t *topo_arg)
 		: topo(topo_arg)
@@ -804,6 +815,8 @@ public:
 	 */
 	nccl_net_ofi_plugin_t(size_t num_devices, const nccl_ofi_topo_t *topo_arg)
 		: p_devs(num_devices, nullptr),
+		  v_devs(num_devices, nullptr),
+		  v_dev_backing(num_devices),
 		  topo(topo_arg)
 	{
 		/* Validate that at least one Libfabric NIC was found */
@@ -832,25 +845,83 @@ public:
 
 	inline int assign_device(size_t device_index, nccl_net_ofi_device_t *device)
 	{
-		if (device_index >= get_num_devices()) {
+		if (device_index >= get_num_physical_devices()) {
 			return -ENOSPC;
 		}
 		p_devs[device_index] = device;
 		return 0;
 	}
 
+	/**
+	 * @brief	Look up a physical or virtual device by NCCL device ID
+	 *
+	 * IDs below the physical count are physical devices; the next
+	 * get_num_virtual_devices() IDs are virtual devices.
+	 */
 	inline nccl_net_ofi_device_t *get_device(size_t device_index) const
 	{
-		if (device_index >= get_num_devices()) {
-			NCCL_OFI_WARN("Invalid device index %zu", device_index);
-			return nullptr;
+		size_t num_physical = get_num_physical_devices();
+		if (device_index < num_physical) {
+			return p_devs[device_index];
 		}
-		return p_devs[device_index];
+		if (device_index - num_physical < get_num_virtual_devices()) {
+			return v_devs[device_index - num_physical];
+		}
+		NCCL_OFI_WARN("Invalid device index %zu", device_index);
+		return nullptr;
 	}
 
-	inline size_t get_num_devices() const
+	inline size_t get_num_physical_devices() const
 	{
 		return p_devs.size();
+	}
+
+	inline size_t get_num_virtual_devices() const
+	{
+		return num_v_devs.load(std::memory_order_acquire);
+	}
+
+	/**
+	 * @brief	Number of physical plus virtual devices, as reported to NCCL
+	 */
+	inline size_t get_num_total_devices() const
+	{
+		return get_num_physical_devices() + get_num_virtual_devices();
+	}
+
+	/**
+	 * @brief	Allocate a virtual device ID, construct the device, and publish it
+	 *
+	 * If a virtual device with the same ordered backing list exists, its ID is
+	 * returned without calling construct.  A failed construction consumes no ID.
+	 *
+	 * @param	backing_devs	Ordered physical device IDs of the virtual device
+	 * @param	construct	Creates the device for the given virtual ID;
+	 *				returns nullptr on failure
+	 * @param	dev_id		Output virtual device ID
+	 * @return	0 on success, -ENOSPC if the virtual device table is full,
+	 *		-EINVAL if construction fails
+	 */
+	int add_vdevice(const std::vector<int> &backing_devs,
+			const std::function<nccl_net_ofi_device_t *(int)> &construct,
+			int *dev_id);
+
+	/**
+	 * @brief	Whether NCCL may create virtual devices through make_vdevice()
+	 */
+	virtual bool supports_vdevices() const
+	{
+		return false;
+	}
+
+	/**
+	 * @brief	Create a virtual device from an ordered list of physical device IDs
+	 *
+	 * @return	0 with dev_id set, or a negative errno if the request is rejected
+	 */
+	virtual int make_vdevice(const std::vector<int> &backing_devs, int *dev_id)
+	{
+		return -ENOTSUP;
 	}
 
 	inline const nccl_ofi_topo_t *get_topo() const
@@ -868,8 +939,37 @@ public:
 					 int num_devices,
 					 nccl_ofi_properties_t *props) const;
 protected:
-	/* Array of devices */
+	/**
+	 * @brief	Size the physical and virtual device tables
+	 *
+	 * Must be called once, before devices are assigned, by plugins
+	 * that use the default constructor.
+	 */
+	inline void set_num_physical_devices(size_t num_devices)
+	{
+		p_devs.resize(num_devices, nullptr);
+		v_devs.resize(num_devices, nullptr);
+		v_dev_backing.resize(num_devices);
+	}
+
+	/* Array of physical devices */
 	std::vector<nccl_net_ofi_device_t *> p_devs;
+
+	/*
+	 * Virtual devices, capped at the physical count since NCCL places each
+	 * physical NIC in at most one vNIC.  Never resized after creation, so
+	 * slots below num_v_devs can be read without v_devs_lock.
+	 */
+	std::vector<nccl_net_ofi_device_t *> v_devs;
+
+	/* Ordered backing physical device IDs of each virtual device */
+	std::vector<std::vector<int>> v_dev_backing;
+
+	/* Published virtual device count; stored with release after the slot is filled */
+	std::atomic<size_t> num_v_devs{0};
+
+	/* Serializes add_vdevice() */
+	std::mutex v_devs_lock;
 
 	/*
 	 * Hardware topology (non-owning pointer).

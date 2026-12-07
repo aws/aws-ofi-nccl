@@ -25,7 +25,7 @@ inline bool nccl_ofi_gin_gdaki_capable(const struct fi_info *prov = nullptr)
 #if HAVE_GDAKI
 	if (prov == nullptr) {
 		nccl_net_ofi_plugin_t *plugin = nccl_net_ofi_get_plugin();
-		if (plugin != nullptr && plugin->get_num_devices() > 0 &&
+		if (plugin != nullptr && plugin->get_num_physical_devices() > 0 &&
 		    plugin->get_device(0) != nullptr) {
 			prov = plugin->get_device(0)->get_ofi_info();
 		}

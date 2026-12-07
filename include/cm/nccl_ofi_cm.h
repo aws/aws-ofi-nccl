@@ -42,7 +42,8 @@ public:
 	/**
 	 * Set transport-specific data to be sent in the connect response message
 	 *
-	 * @param data: transport-provided buffer of size conn_msg_size
+	 * @param data: transport-provided buffer
+	 * @param size: size of data, at most the CM's maximum message data size
 	 */
 	void set_conn_resp_msg_data(const void *data, size_t size);
 
@@ -66,7 +67,7 @@ private:
 	 * of this constructor.
 	 */
 	nccl_ofi_cm_receiver(nccl_ofi_cm::cm_resources &resources,
-			     const nccl_ofi_cm_conn_msg &conn_msg);
+			     const nccl_ofi_cm_conn_msg &conn_msg, size_t data_size);
 
 	nccl_ofi_cm::cm_resources &resources;
 	fi_addr_t dest_addr;
@@ -125,8 +126,10 @@ private:
 	 *
 	 * @param cm:
 	 *      An instance of the connect manager for this domain
+	 * @param handle_flags:
+	 *      Flags (NCCL_OFI_CM_HANDLE_FORMAT_FLAG) ORed into the handle's comm_id
 	 */
-	nccl_ofi_cm_listener(nccl_ofi_cm::cm_resources &resources);
+	nccl_ofi_cm_listener(nccl_ofi_cm::cm_resources &resources, uint64_t handle_flags);
 
 	nccl_ofi_cm::cm_resources &resources;
 	uint64_t listener_id;
@@ -236,8 +239,9 @@ public:
 	 * 	plugin endpoint object holding the CQ required for CM
 	 *
 	 * @param conn_msg_data_size:
-	 *      size of transport-specific part of connect and connect response
-	 *      messages
+	 *      maximum size of transport-specific part of connect and connect
+	 *      response messages.  Receive buffers are sized for this; each
+	 *      message is sent and delivered with its own size.
 	 */
 	nccl_ofi_connection_manager(nccl_net_ofi_domain_t &domain, nccl_net_ofi_ep_t &ep,
 				    size_t conn_msg_data_size);
@@ -252,8 +256,11 @@ public:
 
 	/**
 	 * Create a new listener to accept connections
+	 *
+	 * @param handle_flags: flags ORed into the handle's comm_id, for the
+	 *                      connecting peer to read
 	 */
-	nccl_ofi_cm_listener* listen();
+	nccl_ofi_cm_listener* listen(uint64_t handle_flags = 0);
 
 	/**
 	 * Establish a new connection to the listener identified by handle
@@ -266,7 +273,7 @@ public:
 	 * 	Connect message. This should point to a buffer of size
 	 * 	conn_msg_size
 	 * @param conn_msg_size
-	 * 	Size of connect message
+	 * 	Size of connect message, at most the CM's maximum message data size
 	 */
 	nccl_ofi_cm_send_connector* connect(nccl_net_ofi_conn_handle handle,
 					    const void *transport_connect_msg,

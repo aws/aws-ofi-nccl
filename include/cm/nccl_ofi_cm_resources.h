@@ -209,8 +209,8 @@ public:
 	endpoint ep;
 
 private:
-	/* Size of the transport-specific data in the connect messages This must
-	   be initialized before get_conn_msg{_data}_size() is called. */
+	/* Maximum size of the transport-specific data in the connect messages.
+	   This must be initialized before get_conn_msg{_data}_size() is called. */
 	size_t conn_msg_data_size;
 
 public:
@@ -222,9 +222,10 @@ public:
 	 *
 	 * Each entry is a pair (id, callback), where id is a connector ID received
 	 * in the connection message (nccl_ofi_cm_conn_msg) and callback will be
-	 * called with the connect message as a parameter.
+	 * called with the connect message and the size of its transport data.
 	 */
-	using callback_fn_t = std::function<void(nccl_ofi_cm_conn_msg &conn_msg)>;
+	using callback_fn_t = std::function<void(nccl_ofi_cm_conn_msg &conn_msg,
+						 size_t data_size)>;
 	std::unordered_map<uint64_t, callback_fn_t> callback_map;
 
 	pending_requests_queue pending_reqs_queue;
@@ -246,8 +247,8 @@ public:
 	 * 	plugin endpoint object holding the CQ the CM endpoint will bound to
 	 *
 	 * @param conn_msg_data_size:
-	 *      size of transport-specific part of connect and connect response
-	 *      messages
+	 *      maximum size of transport-specific part of connect and connect
+	 *      response messages
 	 */
 	cm_resources(nccl_net_ofi_domain_t &domain, nccl_net_ofi_ep_t &ep,
 		     size_t conn_msg_data_size);
@@ -261,14 +262,14 @@ public:
 	uint64_t get_next_connector_id() { return next_connector_id++; }
 
 	/**
-	 * Size of the transport-specific data part of the connect (-response)
-	 * message
+	 * Maximum size of the transport-specific data part of the connect
+	 * (-response) message
 	 */
 	size_t get_conn_msg_data_size() { return conn_msg_data_size; }
 
 	/**
-	 * Size of the full connect message, including the CM part
-	 * (nccl_ofi_cm_conn_msg) and the transport-specific part (of size
+	 * Maximum size of the full connect message, including the CM part
+	 * (nccl_ofi_cm_conn_msg) and the transport-specific part (of size up to
 	 * conn_msg_data_size)
 	 */
 	size_t get_conn_msg_size() { return sizeof(nccl_ofi_cm_conn_msg) + conn_msg_data_size; }

@@ -82,6 +82,16 @@ static inline ncclResult_t nccl_net_ofi_retval_translate(int retval)
 ncclResult_t nccl_net_ofi_init(ncclDebugLogger_t logFunction);
 ncclResult_t nccl_net_ofi_fini();
 ncclResult_t nccl_net_ofi_devices(int *ndev);
+
+/**
+ * Whether the initialized plugin accepts makeVDevice requests
+ */
+bool nccl_net_ofi_vdevice_supported();
+
+/**
+ * Create a virtual device from ndevs ordered physical device IDs
+ */
+ncclResult_t nccl_net_ofi_make_vdevice(int *dev_id, int ndevs, const int *devs);
 ncclResult_t nccl_net_ofi_get_properties(int dev, struct nccl_ofi_properties *ofi_properties);
 ncclResult_t nccl_net_ofi_listen(int dev, void* handle, void **listenComm,
 				 unsigned int domain_key, unsigned int resource_key);

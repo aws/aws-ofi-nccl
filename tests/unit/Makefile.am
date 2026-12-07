@@ -29,6 +29,8 @@ noinst_PROGRAMS = \
 	dlopen_c_test \
 	param \
 	platform_manager \
+	plugin_vdevice \
+	sendrecv_virtual \
 	spinlock \
 	spsc_ring \
 	mpsc_ring
@@ -68,6 +70,8 @@ histogram_SOURCES = $(base_sources) histogram.cpp
 dlopen_c_test_SOURCES = $(base_sources) dlopen_c_test.c
 param_SOURCES = $(base_sources) param.cpp
 platform_manager_SOURCES = $(base_sources) platform_manager.cpp
+plugin_vdevice_SOURCES = $(base_sources) plugin_vdevice.cpp
+sendrecv_virtual_SOURCES = $(base_sources) sendrecv_virtual.cpp
 spinlock_SOURCES = $(base_sources) spinlock.cpp
 spsc_ring_SOURCES = $(base_sources) spsc_ring.cpp
 mpsc_ring_SOURCES = $(base_sources) mpsc_ring.cpp

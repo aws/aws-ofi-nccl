@@ -28,6 +28,13 @@ struct cm_ep_addr {
 	size_t addr_len;
 };
 
+/*
+ * Set by a listener in its handle's comm_id to advertise that it accepts an
+ * extended transport connect message.  Older plugins assign comm_id from a
+ * counter and never set it; the receiving CM masks it before the ID lookup.
+ */
+static constexpr uint64_t NCCL_OFI_CM_HANDLE_FORMAT_FLAG = 1ULL << 63;
+
 /**
  * Represents a message exchanged between peers for connection establishment
  *
