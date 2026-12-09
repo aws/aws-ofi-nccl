@@ -93,6 +93,14 @@ struct nccl_ofi_gin_gdaki_mr_handle {
 #define NCCL_OFI_GDAKI_MAX_RAILS 2
 
 /*
+ * Address handle that EFA treats as invalid (see 3rd-party/efa-gda/CUDA/common/
+ * efa_io_defs.h: "0xFFFF indicates invalid ah"). 0 is a valid handle, so rows
+ * of a target table that are not resolved hold this value. A send to one
+ * completes with INVALID_AH.
+ */
+#define NCCL_OFI_GDAKI_INVALID_AH 0xFFFF
+
+/*
  * NCCL backend versions supported by the EFA GDAKI device layout.
  */
 #define NCCL_OFI_GDAKI_BACKEND_VERSION_1 1
@@ -166,9 +174,9 @@ struct nccl_ofi_gin_gdaki_dev_endpoint_handle {
 	 * Every (slot, peer) tuple is resolved through THIS endpoint's own
 	 * AV (an address handle is AV-local), so the data endpoint and every
 	 * sc endpoint each carry their own table. A (slot, peer) a peer does
-	 * not expose (asymmetric counts) is a zero entry, never addressed (a
-	 * correct caller never directs a signalId at a peer that did not
-	 * create it).
+	 * not expose (asymmetric counts), or a peer not in the peer array,
+	 * holds 0xFFFF, 0, 0 and is never addressed (a correct caller never
+	 * directs a signalId at a peer that did not create it).
 	 *
 	 * Layout is shared with the NCCL mirror in
 	 * nccl_device/gin/efa_gda/gin_efa_gda_dev.h — keep them in sync. */
