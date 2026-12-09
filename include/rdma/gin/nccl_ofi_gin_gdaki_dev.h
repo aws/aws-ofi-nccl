@@ -166,9 +166,9 @@ struct nccl_ofi_gin_gdaki_dev_endpoint_handle {
 	 * Every (slot, peer) tuple is resolved through THIS endpoint's own
 	 * AV (an address handle is AV-local), so the data endpoint and every
 	 * sc endpoint each carry their own table. A (slot, peer) a peer does
-	 * not expose (asymmetric counts) is a zero entry, never addressed (a
-	 * correct caller never directs a signalId at a peer that did not
-	 * create it).
+	 * not expose (asymmetric counts), or a peer not in the peer array,
+	 * holds 0xFFFF, 0, 0 and is never addressed (a correct caller never
+	 * directs a signalId at a peer that did not create it).
 	 *
 	 * Layout is shared with the NCCL mirror in
 	 * nccl_device/gin/efa_gda/gin_efa_gda_dev.h — keep them in sync. */

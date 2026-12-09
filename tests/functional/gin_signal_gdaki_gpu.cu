@@ -160,6 +160,11 @@ int main(int argc, char *argv[])
 	ginConfig.queueDepth = 64;
 	ginConfig.trafficClass = -1;
 	ginConfig.backendVersion = 2;
+	/* Address every rank: a zeroed peer array names no peer. */
+	std::vector<int> peers(nranks);
+	for (int i = 0; i < nranks; i++) peers[i] = i;
+	ginConfig.peerArray = peers.data();
+	ginConfig.peerArrayCount = nranks;
 
 
 	void *proxyCtx = nullptr;

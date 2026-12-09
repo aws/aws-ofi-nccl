@@ -330,8 +330,8 @@ void gdaki_gpu_cq::build(int backend_version_in, const struct fi_efa_cq_attr &cq
  * of signal/counter endpoints, so some (slot, peer) pairs have no remote
  * endpoint. A real EFA address (FI_ADDR_EFA: AH + QPN + QKEY-derived bytes)
  * is never all-zero, so an all-zero slot unambiguously means "absent" and
- * is skipped during addressing — the corresponding table entry stays 0 and
- * is never used by a correct caller (the kernel bounds each post by the
+ * is skipped during addressing — the corresponding table entry stays 0xFFFF
+ * and is never used by a correct caller (the kernel bounds each post by the
  * target's advertised count).
  */
 static bool gdaki_ep_addr_is_absent(const uint8_t *addr, size_t len)
@@ -347,7 +347,8 @@ static bool gdaki_ep_addr_is_absent(const uint8_t *addr, size_t len)
 void gdaki_target_addressing::populate(gdaki_fi_endpoint &endpoint,
 				       const std::vector<uint8_t> &all_addrs,
 				       size_t ep_addr_len, int total_slots, int nranks,
-				       struct fi_efa_ops_gda *gda_ops)
+				       struct fi_efa_ops_gda *gda_ops,
+				       std::span<const int> peers)
 {
 	if (total_slots <= 0 || nranks <= 0) {
 		return;
@@ -358,6 +359,10 @@ void gdaki_target_addressing::populate(gdaki_fi_endpoint &endpoint,
 	qpns.allocate(n);
 	qkeys.allocate(n);
 
+	/* 0xFFFF is the invalid address handle (0 is a valid one): a send to
+	 * an unresolved row fails with INVALID_AH. */
+	std::fill(ahs.host, ahs.host + n, UINT16_MAX);
+
 	/* Build the targetSlot-major table: idx = slot * nranks + peer.
 	 *
 	 * `all_addrs` is the batched-allgather buffer, peer-major:
@@ -367,11 +372,12 @@ void gdaki_target_addressing::populate(gdaki_fi_endpoint &endpoint,
 	 * (an address handle is AV-local) and store it at [slot * nranks + peer].
 	 *
 	 * A (slot, peer) whose peer has no endpoint at that slot (asymmetric
-	 * counts leave a zero address) is skipped; the entry stays 0 and is
-	 * never addressed — the kernel bounds each signalling post by the
-	 * target peer's advertised signal count. */
+	 * counts leave a zero address) is skipped; the entry stays 0xFFFF and
+	 * is never addressed — the kernel bounds each signalling post by the
+	 * target peer's advertised signal count. Ranks not in `peers` are
+	 * not visited. */
 	for (int slot = 0; slot < total_slots; slot++) {
-		for (int peer = 0; peer < nranks; peer++) {
+		for (int peer : peers) {
 			const size_t dst_idx = (size_t)slot * (size_t)nranks + (size_t)peer;
 			const size_t src_idx = (size_t)peer * (size_t)total_slots + (size_t)slot;
 			const uint8_t *addr = all_addrs.data() + src_idx * ep_addr_len;
@@ -422,7 +428,8 @@ void gdaki_endpoint::open(struct fid_domain *domain,
 
 void gdaki_endpoint::populate(int backend_version, struct fi_efa_ops_gda *gda_ops,
 			      const std::vector<uint8_t> &all_addrs,
-			      size_t ep_addr_len, int total_slots, int nranks)
+			      size_t ep_addr_len, int total_slots, int nranks,
+			      std::span<const int> peers)
 {
 	/* Query QP and map SQ MMIO for GPU access. */
 	struct fi_efa_wq_attr sq_attr = {}, rq_attr = {};
@@ -458,7 +465,7 @@ void gdaki_endpoint::populate(int backend_version, struct fi_efa_ops_gda *gda_op
 	gpu_cq.build(backend_version, efa_cq_attr);
 
 	/* Build the [total_slots*nranks] target table in GPU memory. */
-	targets.populate(endpoint, all_addrs, ep_addr_len, total_slots, nranks, gda_ops);
+	targets.populate(endpoint, all_addrs, ep_addr_len, total_slots, nranks, gda_ops, peers);
 }
 
 void gdaki_data_endpoint::open(struct fid_domain *domain,
@@ -481,11 +488,13 @@ void gdaki_data_endpoint::open(struct fid_domain *domain,
 
 void gdaki_data_endpoint::populate(int backend_version, struct fi_efa_ops_gda *gda_ops,
 				   const std::vector<uint8_t> &all_addrs,
-				   size_t ep_addr_len, int total_slots, int nranks)
+				   size_t ep_addr_len, int total_slots, int nranks,
+				   std::span<const int> peers)
 {
 	/* Delegate the shared work (QP/CQ query, MMIO map, GPU QP and CQ,
 	 * target table, sq_size stash) to the inner endpoint. */
-	base.populate(backend_version, gda_ops, all_addrs, ep_addr_len, total_slots, nranks);
+	base.populate(backend_version, gda_ops, all_addrs, ep_addr_len, total_slots, nranks,
+		      peers);
 }
 
 void gdaki_sc_endpoint::open(struct fid_domain *domain, struct fi_info *ref_info,
@@ -521,11 +530,13 @@ void gdaki_sc_endpoint::open(struct fid_domain *domain, struct fi_info *ref_info
 
 void gdaki_sc_endpoint::populate(int backend_version, struct fi_efa_ops_gda *gda_ops,
 				 const std::vector<uint8_t> &all_addrs,
-				 size_t ep_addr_len, int total_slots, int nranks)
+				 size_t ep_addr_len, int total_slots, int nranks,
+				 std::span<const int> peers)
 {
 	/* Delegate the shared work (QP/CQ query, MMIO map, GPU QP and CQ,
 	 * target table) to the inner endpoint. */
-	base.populate(backend_version, gda_ops, all_addrs, ep_addr_len, total_slots, nranks);
+	base.populate(backend_version, gda_ops, all_addrs, ep_addr_len, total_slots, nranks,
+		      peers);
 
 	/*
 	 * Build the two device handles. They share QP / CQ / target

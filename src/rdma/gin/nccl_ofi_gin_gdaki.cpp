@@ -23,6 +23,9 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <numeric>
+#include <optional>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -512,15 +515,36 @@ static void populate_dev_handle(nccl_ofi_gin_gdaki_dev_handle &h,
 	h.putvalue_slot_size       = (uint32_t)ctx->putvalue_slot_size;
 }
 
-/* `backend_version` must already be validated by the caller; see
- * createContext_v14. */
+/* `peers`: the ranks to resolve; no value means every rank. */
 static ncclResult_t nccl_ofi_gin_gdaki_createContext(void *collComm, ncclGinConfig_v13_t *config,
 						     int backend_version,
+						     std::optional<std::span<const int>> peers,
 						     void **ginCtx,
 						     ncclNetDeviceHandle_v11_t **devHandle)
 {
 	if (collComm == nullptr || config == nullptr || ginCtx == nullptr || devHandle == nullptr) {
 		NCCL_OFI_WARN("gin GDAKI: createContext received NULL argument");
+		return ncclInvalidArgument;
+	}
+
+	/*
+	 * backendVersion selects the efa-dp-direct QP/CQ device-struct layout
+	 * that NCCL was built to drive. NCCL picks it from efaGdaBackendMinVersions[]
+	 * and passes it here; the plugin must build exactly that layout or refuse.
+	 * Building a layout NCCL did not request would hand its kernel a struct it
+	 * drives with the wrong field offsets -> silent memory corruption.
+	 *
+	 * backendVersion 1 selects the original efa-dp-direct layout;
+	 * backendVersion 2 selects the version-1 layout.
+	 */
+	if (backend_version < NCCL_OFI_GDAKI_MIN_BACKEND_VERSION ||
+	    backend_version > NCCL_OFI_GDAKI_MAX_BACKEND_VERSION) {
+		NCCL_OFI_WARN("gin GDAKI: unsupported backendVersion %d "
+			      "(plugin supports %d..%d); refusing rather than "
+			      "building a mismatched device struct",
+			      backend_version,
+			      NCCL_OFI_GDAKI_MIN_BACKEND_VERSION,
+			      NCCL_OFI_GDAKI_MAX_BACKEND_VERSION);
 		return ncclInvalidArgument;
 	}
 
@@ -598,6 +622,14 @@ static ncclResult_t nccl_ofi_gin_gdaki_createContext(void *collComm, ncclGinConf
 	ncclNetDeviceHandle_v11_t *dev_handle_out = nullptr;
 
 	try {
+		/* The v14 table has no peer array: resolve every rank. */
+		std::vector<int> all_ranks;
+		if (!peers.has_value()) {
+			all_ranks.resize(nranks);
+			std::iota(all_ranks.begin(), all_ranks.end(), 0);
+			peers = all_ranks;
+		}
+
 		/*
 		 * Step 1: Reuse the proxy plugin's libfabric domains, one per
 		 * rail (EFA NIC).
@@ -856,18 +888,18 @@ static ncclResult_t nccl_ofi_gin_gdaki_createContext(void *collComm, ncclGinConf
 			 */
 			ctx->data[ctx_id]->populate(ctx->backend_version, gda_ops,
 						    all_addrs, ep_addr_len,
-						    (int)total_slots, nranks);
+						    (int)total_slots, nranks, *peers);
 			/* pvdata's target table resolves the same peer target slots as
 			 * data (through its own AV), so signalled PutValue can address the
 			 * peer sc EP and no-signal PutValue the peer data EP. */
 			ctx->pvdata[ctx_id]->populate(ctx->backend_version, gda_ops,
 						      all_addrs, ep_addr_len,
-						      (int)total_slots, nranks);
+						      (int)total_slots, nranks, *peers);
 			for (int i = 0; i < local_n_sc; i++) {
 				ctx->sc_endpoints[ctx_id][i]->populate(
 					ctx->backend_version, gda_ops,
 					all_addrs, ep_addr_len,
-					(int)total_slots, nranks);
+					(int)total_slots, nranks, *peers);
 			}
 
 			/* Build this rank's own counter/signal handle arrays from
@@ -1248,27 +1280,6 @@ static ncclResult_t nccl_ofi_gin_gdaki_createContext_v14(void *collComm, ncclGin
 		return ncclInvalidArgument;
 	}
 
-	/*
-	 * backendVersion selects the efa-dp-direct QP/CQ device-struct layout
-	 * that NCCL was built to drive. NCCL picks it from efaGdaBackendMinVersions[]
-	 * and passes it here; the plugin must build exactly that layout or refuse.
-	 * Building a layout NCCL did not request would hand its kernel a struct it
-	 * drives with the wrong field offsets -> silent memory corruption.
-	 *
-	 * backendVersion 1 selects the original efa-dp-direct layout;
-	 * backendVersion 2 selects the version-1 layout.
-	 */
-	if (config->backendVersion < NCCL_OFI_GDAKI_MIN_BACKEND_VERSION ||
-	    config->backendVersion > NCCL_OFI_GDAKI_MAX_BACKEND_VERSION) {
-		NCCL_OFI_WARN("gin GDAKI: unsupported backendVersion %d "
-			      "(plugin supports %d..%d); refusing rather than "
-			      "building a mismatched device struct",
-			      config->backendVersion,
-			      NCCL_OFI_GDAKI_MIN_BACKEND_VERSION,
-			      NCCL_OFI_GDAKI_MAX_BACKEND_VERSION);
-		return ncclInvalidArgument;
-	}
-
 	ncclGinConfig_v13_t config_v13;
 	memset(&config_v13, 0, sizeof(config_v13));
 	config_v13.nSignals = config->nSignals;
@@ -1277,7 +1288,7 @@ static ncclResult_t nccl_ofi_gin_gdaki_createContext_v14(void *collComm, ncclGin
 	config_v13.queueDepth = config->queueDepth;
 	config_v13.trafficClass = config->trafficClass;
 	return nccl_ofi_gin_gdaki_createContext(collComm, &config_v13,
-						config->backendVersion, ginCtx,
+						config->backendVersion, std::nullopt, ginCtx,
 						devHandle);
 }
 
@@ -1307,7 +1318,7 @@ NCCL_OFI_EXPORT_SYMBOL ncclGin_v14_t ncclGinPlugin_v14 = {
  *   - connect() takes an abortFlag, which this backend stores on the put_comm
  *     so every setup collective it owns can be interrupted;
  *   - ncclGinConfig replaces rankStride with peerArray/peerArrayCount, which
- *     this backend does not act on yet (it addresses every peer).
+ *     name the peers that this rank sends to.
  * NCCL probes the tables in the order v15, v14, v13 and uses the first it
  * finds, so this one supersedes ncclGinPlugin_v14 above on NCCL 2.32.4+.
  */
@@ -1338,20 +1349,18 @@ static ncclResult_t nccl_ofi_gin_gdaki_createContext_v15(void *collComm, ncclGin
 		return ncclInvalidArgument;
 	}
 
-	/* Every field this backend acts on is shared with v14, so hand it the v14
-	 * config and let it do the backendVersion check in one place. peerArray /
-	 * peerArrayCount name the peers NCCL wants connected; GDAKI connects the
-	 * whole communicator and so does not act on them, exactly as it did not
-	 * act on the rankStride they replace. */
-	ncclGinConfig_v14_t config_v14;
-	memset(&config_v14, 0, sizeof(config_v14));
-	config_v14.nSignals = config->nSignals;
-	config_v14.nCounters = config->nCounters;
-	config_v14.nContexts = config->nContexts;
-	config_v14.queueDepth = config->queueDepth;
-	config_v14.trafficClass = config->trafficClass;
-	config_v14.backendVersion = config->backendVersion;
-	return nccl_ofi_gin_gdaki_createContext_v14(collComm, &config_v14, ginCtx, devHandle);
+	ncclGinConfig_v13_t config_v13;
+	memset(&config_v13, 0, sizeof(config_v13));
+	config_v13.nSignals = config->nSignals;
+	config_v13.nCounters = config->nCounters;
+	config_v13.nContexts = config->nContexts;
+	config_v13.queueDepth = config->queueDepth;
+	config_v13.trafficClass = config->trafficClass;
+	/* NCCL passes a null pointer with a count of 0 for an empty list. */
+	const std::span<const int> peers(config->peerArray, (size_t)config->peerArrayCount);
+	return nccl_ofi_gin_gdaki_createContext(collComm, &config_v13,
+						config->backendVersion, peers, ginCtx,
+						devHandle);
 }
 
 NCCL_OFI_EXPORT_SYMBOL ncclGin_v15_t ncclGinPlugin_v15 = {
