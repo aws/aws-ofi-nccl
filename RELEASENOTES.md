@@ -7,6 +7,21 @@
 - Debian 12 and Debian 13
 - RHEL 9 and RHEL 10
 
+# v1.23.1 (2026-12)
+
+The 1.23.1 release series has been tested with [NCCL v2.32.7-1](https://github.com/NVIDIA/nccl/releases/tag/v2.32.7-1) while maintaining backward compatibility with older NCCL versions ([NCCL v2.17.1](https://github.com/NVIDIA/nccl/releases/tag/v2.17.1-1) and later).
+
+This release has been tested with [Libfabric v2.7.0amzn4.0](https://github.com/aws/libfabric/releases/tag/v2.7.0amzn4.0). The plugin requires at least [Libfabric v1.11.0](https://github.com/ofiwg/libfabric/releases/tag/v1.11.0), and compiling AWS-specific support requires at least [Libfabric v1.22.0](https://github.com/ofiwg/libfabric/releases/tag/v1.22.0). GPU-Initiated Networking (GIN) with the kernel-initiated data path requires at least [Libfabric v2.6.0](https://github.com/ofiwg/libfabric/releases/tag/v2.6.0).
+
+### New Features:
+
+- Added support for the NCCL tuner plugin API v7, introduced in NCCL v2.32. This lets the plugin tune NCCL's cost model on p7-verarubin and p7n-verarubin instances.
+- Added platform support and performance tuning for p7-verarubin and p7n-verarubin instances.
+
+### Bug Fixes and Improvements:
+
+- Fixed a hang in EFA-GDA GIN put operations on memory registered through DMA-BUF. The plugin returned a memory handle that the GPU could not use, so these puts never completed.
+
 # v1.23.0 (2026-11)
 
 The 1.23.0 release series has been tested with [NCCL v2.32.6-1](https://github.com/NVIDIA/nccl/tree/v2.32.6-1) while maintaining backward compatibility with older NCCL versions ([NCCL v2.17.1](https://github.com/NVIDIA/nccl/releases/tag/v2.17.1-1) and later).
