@@ -830,6 +830,7 @@ int nccl_net_ofi_rdma_recv_comm::drain_recv_eager_queue(nccl_net_ofi_ep_t &comm_
 			rdma_recv_req *recv_data = static_cast<rdma_recv_req *>(recv_req);
 			int sub_idx = eager_match_recv(recv_req, entry->tag);
 			if (sub_idx >= 0) {
+				NCCL_OFI_PROF_RECORD_EAGER_RECV_MATCH(entry, recv_data);
 				this->eager_copy_to_sub_recv(comm_ep, recv_req, entry->rx_buff_req, sub_idx);
 				entry->handled = true;
 				bool all_consumed = true;
@@ -918,7 +919,7 @@ int nccl_net_ofi_rdma_recv_comm::handle_eager_recv(
 	recv_eager_sorted_insert(&this->recv_eager_list, new_entry);
 
 	NCCL_OFI_TRACE_EAGER_RECV(this->dev_id, rail_id, this, msg_seq_num,
-							eager_tag);
+							eager_tag, new_entry);
 
 	ret = this->drain_recv_eager_queue(comm_ep);
 
@@ -945,6 +946,8 @@ static int handle_close_msg_recv(nccl_net_ofi_rdma_ep_t &ep, nccl_net_ofi_rdma_r
 			      close_msg->send_comm_id);
 		return -EINVAL;
 	}
+
+	NCCL_OFI_PROF_ACTIVE_COMM(s_comm->nccl_comm_id, s_comm->dev_id);
 
 	assert(s_comm->received_close_message == false);
 	s_comm->received_close_message = true;
@@ -1007,7 +1010,7 @@ static inline int handle_rx_buff_recv(nccl_net_ofi_rdma_ep_t &ep,
 		ret = handle_close_msg_recv(ep, rx_buff_req);
 
 		break;
-	case NCCL_OFI_RDMA_MSG_EAGER:
+	case NCCL_OFI_RDMA_MSG_EAGER: {
 		/* Eager message receive completion */
 
 		r_comm = device->rdma_device_get_recv_comm(GET_COMM_ID_FROM_IMM(cq_entry->data));
@@ -1026,12 +1029,15 @@ static inline int handle_rx_buff_recv(nccl_net_ofi_rdma_ep_t &ep,
 		   endpoint whose CQ is being polled */
 		assert(r_comm->ep.get() == &ep);
 
+		NCCL_OFI_PROF_ACTIVE_COMM(r_comm->nccl_comm_id, r_comm->dev_id);
+
 		ret = r_comm->handle_eager_recv(ep, GET_SEQ_NUM_FROM_IMM(cq_entry->data),
 						rx_buff_req, rail_id);
 		if (OFI_UNLIKELY(ret != 0)) {
 			goto exit;
 		}
 		break;
+	}
 	default:
 		NCCL_OFI_WARN("Recv completion with unexpected type");
 		ret = -EINVAL;
@@ -1092,6 +1098,8 @@ static inline int handle_write_comp(struct fi_cq_data_entry *cq_entry, nccl_net_
 	if (!req) {
 		return -EINVAL;
 	}
+
+	NCCL_OFI_PROF_ACTIVE_COMM(req->comm->nccl_comm_id, req->dev_id);
 
 	rdma_recv_req *recv_data = static_cast<rdma_recv_req *>(req);
 
@@ -1190,6 +1198,19 @@ typedef struct freelist_regmr_fn_handle {
 	nccl_net_ofi_rdma_domain_t *domain;
 } freelist_regmr_fn_handle_t;
 
+#if HAVE_PROFILING
+nccl_net_ofi_rdma_mr_handle_t *nccl_ofi_prof_get_rx_buff_mr_handle(nccl_net_ofi_rdma_req *rx_buff_req)
+{
+	auto *rx_data = static_cast<rdma_rx_buff_req *>(rx_buff_req);
+	if (rx_data == nullptr || rx_data->rx_buff_fl_elem == nullptr ||
+	    rx_data->rx_buff_fl_elem->mr_handle == nullptr) {
+		return nullptr;
+	}
+	auto *fl_handle = static_cast<freelist_regmr_fn_handle_t *>(rx_data->rx_buff_fl_elem->mr_handle);
+	return fl_handle->mr_handle;
+}
+#endif
+
 static ssize_t send_ctrl_post(nccl_net_ofi_rdma_recv_comm *r_comm,
 			      nccl_ofi_freelist::fl_entry *ctrl_fl_elem,
 			      uint16_t rail_id,
@@ -1253,6 +1274,7 @@ int nccl_net_ofi_rdma_context::handle_cq_entry(nccl_net_ofi_ep_t &ep,
 		/* All other completion types dispatch to a single virtual
 		 * handler on the request; the subclass branches internally
 		 * on comp_flags as needed. */
+		NCCL_OFI_PROF_ACTIVE_REQ(req);
 		ret = req->handle_completion(ep, comp_flags, rail_id);
 	} else {
 		NCCL_OFI_WARN("Unexpected comp_flags on cq event 0x%016" PRIX64, comp_flags);
@@ -1323,6 +1345,8 @@ int nccl_net_ofi_rdma_context::handle_error_entry([[maybe_unused]] nccl_net_ofi_
 
 	req = this->get_req(rail_id);
 	assert(req);
+
+	NCCL_OFI_PROF_ACTIVE_REQ(req);
 
 	PlatformManager::get_global().get_platform().log_cq_error(req, cq, err_entry,
 								  nccl_net_ofi_req_str(req));
@@ -1417,6 +1441,8 @@ int nccl_net_ofi_rdma_ep_t::process_pending_reqs()
 		}
 		nccl_net_ofi_rdma_req *req = this->pending_reqs_queue.front();
 		this->pending_reqs_queue.pop_front();
+
+		NCCL_OFI_PROF_ACTIVE_REQ(req);
 
 		/* Every postable subclass overrides post(); unpostable types
 		 * (RECV_SEGMS, SEND_CLOSE if somehow queued) fall through to
@@ -2062,6 +2088,12 @@ static int finish_connect(nccl_net_ofi_rdma_send_comm *s_comm)
 	/* Set remote comm ID to remote recv comm ID */
 	s_comm->remote_comm_id = conn_resp->comm_id;
 
+#if HAVE_PROFILING
+	/* Save remote rank (for profiling). */
+	s_comm->remote_rank = conn_resp->rank;
+	s_comm->remote_dev_id = conn_resp->dev_id;
+#endif
+
 	/* Initialize rails `1...num_rails-1' */
 	ret = init_send_comm_rails(s_comm, ep, dev_id,
 				   conn_resp->ep_names,
@@ -2218,6 +2250,8 @@ int nccl_net_ofi_rdma_req::test(int *done, int *size_p)
 	/* Retrieve and validate endpoint */
 	nccl_net_ofi_rdma_ep_t *ep = (nccl_net_ofi_rdma_ep_t *)base_comm->ep.get();
 	assert(ep != NULL);
+
+	NCCL_OFI_PROF_RECORD_TEST(base_comm);
 
 	std::lock_guard eplock(ep->ep_lock);
 
@@ -2386,7 +2420,9 @@ int rdma_send_req::post_eager(nccl_net_ofi_rdma_send_comm *s_comm,
 	msg.context = rdma_req_get_ofi_context(this, rail_id);
 	msg.data = this->wdata;
 
+	NCCL_OFI_PROF_RECORD_FI_SENDMSG_START(s_comm, rail_id, xfer_info->msg_size);
 	ssize_t rc = fi_sendmsg(comm_rail->local_ep, &msg, FI_REMOTE_CQ_DATA);
+	NCCL_OFI_PROF_RECORD_FI_SENDMSG_END(s_comm, rail_id, xfer_info->msg_size, (int)rc, this);
 
 	if ((rc != 0) && (rc != -FI_EAGAIN)) {
 		NCCL_OFI_WARN("fi_sendmsg (eager) failed; RC: %zd, Error: %s",
@@ -2432,6 +2468,7 @@ int rdma_send_req::post()
 		void *desc = fi_mr_desc(rail_mr_handle);
 
 		if (this->no_target_completion) {
+			NCCL_OFI_PROF_RECORD_FI_WRITE_START(s_comm, rail_id, xfer_info->msg_size);
 			ret = fi_write(comm_rail->local_ep,
 				       (void *)((uintptr_t)this->buff + xfer_info->offset),
 				       xfer_info->msg_size, desc,
@@ -2439,7 +2476,9 @@ int rdma_send_req::post()
 				       this->remote_buff_offset + xfer_info->offset,
 				       this->remote_mr_key[rail_id],
 				       rdma_req_get_ofi_context(this, rail_id));
+			NCCL_OFI_PROF_RECORD_FI_WRITE_END(s_comm, rail_id, xfer_info->msg_size, ret, this);
 		} else {
+			NCCL_OFI_PROF_RECORD_FI_WRITE_DATA_START(s_comm, rail_id, xfer_info->msg_size);
 			ret = fi_writedata(comm_rail->local_ep,
 					   (void *)((uintptr_t)this->buff + xfer_info->offset),
 					   xfer_info->msg_size, desc, this->wdata,
@@ -2447,6 +2486,7 @@ int rdma_send_req::post()
 					   this->remote_buff_offset + xfer_info->offset,
 					   this->remote_mr_key[rail_id],
 					   rdma_req_get_ofi_context(this, rail_id));
+			NCCL_OFI_PROF_RECORD_FI_WRITE_DATA_END(s_comm, rail_id, xfer_info->msg_size, ret, this);
 		}
 
 		if ((ret != 0) && (ret != -FI_EAGAIN)) {
@@ -2592,7 +2632,9 @@ int rdma_recv_req::post()
 
 	NCCL_OFI_TRACE(NCCL_NET, "Posting %zu-byte control message%s on rail %u",
 		       ctrl_msg_len, inject ? " with FI_INJECT" : "", rail_id);
+	NCCL_OFI_PROF_RECORD_FI_WRITEMSG_START(this, rail_id, ctrl_msg_len);
 	ssize_t rc = fi_writemsg(comm_rail->local_ep, &msg, inject ? FI_INJECT : 0);
+	NCCL_OFI_PROF_RECORD_FI_WRITEMSG_END(this, rail_id, (int)rc);
 
 	if (rc == 0) {
 		NCCL_OFI_TRACE_WRITE_CTRL_START(this->dev_id, rail_id, this->comm, this, this->msg_seq_num);
@@ -2759,6 +2801,7 @@ int rdma_eager_copy_req::post()
 			     buff_offset,
 			     rx_key, rdma_req_get_ofi_context(this, rx_rail_id));
 
+	NCCL_OFI_PROF_RECORD_EAGER_COPY_START(this, rx_rail_id, rx_data->recv_len, sub_idx, rc);
 	if ((rc != 0) && (rc != -FI_EAGAIN)) {
 		NCCL_OFI_WARN("Error posting RDMA ctrl request. RC: %zd, Error: %s",
 			      rc, fi_strerror(-rc));
@@ -2920,6 +2963,7 @@ int rdma_eager_copy_req::handle_completion(nccl_net_ofi_ep_t &ep,
 	/* Get size of received data */
 	rdma_rx_buff_req *rx_data = static_cast<rdma_rx_buff_req *>(this->eager_rx_buff_req);
 	size_t eager_size = rx_data->recv_len;
+	NCCL_OFI_PROF_RECORD_EAGER_COPY_END(this, rail_id, eager_size);
 
 	/* Check posted count and re-post rx buffer if needed */
 	ret = check_post_rx_buff_req(static_cast<nccl_net_ofi_rdma_ep_t &>(ep),
@@ -3078,6 +3122,9 @@ int nccl_net_ofi_rdma_domain_t::reg_mr_on_device(nccl_ofi_mr_ckey_ref ckey,
 			      this->rdma_domain_get_device()->dev_id);
 		goto error;
 	}
+#if HAVE_PROFILING
+	ret_handle->prof_mem_type = nccl_ofi_prof_mem_type_from_iface(mr_attr.iface);
+#endif
 
 	/* Register and bind memory on each data rail */
 	for (uint16_t rail_id = 0; rail_id != num_rails; ++rail_id) {
@@ -3536,6 +3583,8 @@ int nccl_net_ofi_rdma_recv_comm::recv(int n, void **buffers,
 			      NCCL_OFI_MAX_REQUESTS);
 		return ret;
 	}
+
+	NCCL_OFI_PROF_RECORD_IRECV(this);
 
 	device_id = this->dev_id;
 
@@ -4014,6 +4063,8 @@ static inline int progress_closing_recv_comm(nccl_net_ofi_rdma_recv_comm *r_comm
 	nccl_net_ofi_rdma_ep_t *ep = (nccl_net_ofi_rdma_ep_t *)
 		r_comm->ep.get();
 
+	NCCL_OFI_PROF_ACTIVE_COMM(r_comm->nccl_comm_id, r_comm->dev_id);
+
 	std::lock_guard eplock(ep->ep_lock);
 	if (!ep->ep_active) {
 		/**
@@ -4196,6 +4247,8 @@ static inline int progress_closing_send_comm(nccl_net_ofi_rdma_send_comm *s_comm
 	nccl_net_ofi_rdma_ep_t *ep = (nccl_net_ofi_rdma_ep_t *)
 		s_comm->ep.get();
 
+	NCCL_OFI_PROF_ACTIVE_COMM(s_comm->nccl_comm_id, s_comm->dev_id);
+
 	std::lock_guard eplock(ep->ep_lock);
 	if (!ep->ep_active) {
 		/**
@@ -4331,6 +4384,8 @@ int nccl_net_ofi_rdma_recv_comm::close()
 {
 	int ret = 0;
 
+	NCCL_OFI_PROF_RECORD_COMM_CLOSE(this);
+
 	/* If there are still requests in-flight (pending completions) that are not
 	 * flush requests that we marked as complete in "test" before getting the completion
 	 * event, we need to also close the endpoint and invalidate the domain */
@@ -4411,6 +4466,8 @@ int nccl_net_ofi_rdma_recv_comm::flush(int n, void **buffers,
 	int flush_n = 0;
 	bool network_busy = false;
 	nccl_net_ofi_rdma_ep_t *endpoint = this->get_ep();
+
+	NCCL_OFI_PROF_ACTIVE_COMM(this->nccl_comm_id, this->dev_id);
 
 	std::lock_guard eplock(endpoint->ep_lock);
 
@@ -4532,6 +4589,10 @@ nccl_net_ofi_rdma_recv_comm::nccl_net_ofi_rdma_recv_comm()
 	nccl_ofi_reqs_fl = nullptr;
 	local_comm_id = 0;
 	remote_comm_id = 0;
+#if HAVE_PROFILING
+	remote_rank = UINT32_MAX;
+	remote_dev_id = UINT32_MAX;
+#endif
 	next_msg_seq_num = 0;
 	msgbuff = nullptr;
 	ctrl_buff_fl = nullptr;
@@ -4654,6 +4715,8 @@ int nccl_net_ofi_rdma_recv_comm::read(void* dest, size_t size, void* mhandle,
 	endpoint = (nccl_net_ofi_rdma_ep_t *)this->ep.get();
 	assert(endpoint != NULL);
 
+	NCCL_OFI_PROF_ACTIVE_COMM(this->nccl_comm_id, this->dev_id);
+
 	std::lock_guard eplock(endpoint->ep_lock);
 
 	CHECK_ENDPOINT_ACTIVE(endpoint, "read");
@@ -4718,6 +4781,11 @@ nccl_net_ofi_rdma_req::nccl_net_ofi_rdma_req(nccl_net_ofi_rdma_req_type_t type)
 	this->size = 0;
 	this->state = NCCL_OFI_RDMA_REQ_CREATED;
 	this->elem = nullptr;
+#if HAVE_PROFILING
+	this->req_start_time = 0;
+	this->first_seg_complete_time = 0;
+	this->last_seg_complete_time = 0;
+#endif
 }
 
 
@@ -4814,6 +4882,12 @@ static nccl_net_ofi_rdma_recv_comm *prepare_recv_comm(nccl_net_ofi_rdma_domain_t
 
 	r_comm->remote_comm_id = conn_msg->comm_id;
 	r_comm->remote_mailbox_addr = conn_msg->ctrl_addr;
+
+#if HAVE_PROFILING
+	/* Save remote rank (for profiling) */
+	r_comm->remote_rank = conn_msg->rank;
+	r_comm->remote_dev_id = conn_msg->dev_id;
+#endif
 
 	for (uint16_t rail_id = 0; rail_id < num_rails; rail_id++) {
 		r_comm->remote_mr_key[rail_id] = conn_msg->ctrl_mr_key[rail_id];
@@ -5015,6 +5089,12 @@ void nccl_net_ofi_rdma_ep_t::prepare_conn_resp(nccl_net_ofi_rdma_recv_comm *r_co
 		       ep_rail->local_ep_name_len);
 		rdma_ep_name->ep_name_len = ep_rail->local_ep_name_len;
 	}
+
+#if HAVE_PROFILING
+	/* Send to peer this rank and device (for profiling). */
+	conn_resp->rank = nccl_ofi_prof_get_local_rank();
+	conn_resp->dev_id = static_cast<uint32_t>(dev_id);
+#endif
 }
 
 
@@ -5673,6 +5753,9 @@ int nccl_net_ofi_rdma_send_comm::send(void *data, size_t size, int tag,
 		return ret;
 	}
 
+	/* Profile latency of isend callback. */
+	NCCL_OFI_PROF_RECORD_ISEND(s_comm);
+
 	endpoint = (nccl_net_ofi_rdma_ep_t *)s_comm->ep.get();
 	assert(endpoint != NULL);
 
@@ -5767,6 +5850,8 @@ int nccl_net_ofi_rdma_send_comm::send(void *data, size_t size, int tag,
 	/* Check if the control message for the next message is present */
 	if (!have_ctrl) {
 		if (!eager) {
+			/* Profile plugin no-send-buf event. */
+			NCCL_OFI_PROF_RECORD_NO_SEND_BUF(s_comm, msg_seq_num, size, tag);
 			*base_req = NULL;
 			ret = 0;
 			goto error;
@@ -5894,6 +5979,8 @@ int nccl_net_ofi_rdma_send_comm::close()
 
 	nccl_net_ofi_rdma_send_comm *s_comm = this;
 
+	NCCL_OFI_PROF_RECORD_COMM_CLOSE(s_comm);
+
 	/* If there are still requests in-flight, we need to also close the
 	 * endpoint and invalidate the domain */
 	if (s_comm->num_inflight_reqs > 0) {
@@ -5963,6 +6050,12 @@ void nccl_net_ofi_rdma_ep_t::prepare_send_connect_message(uint32_t local_comm_id
 		conn_msg->ep_names[rail_id].ep_name_len =
 			this->rails[rail_id].local_ep_name_len;
 	}
+
+#if HAVE_PROFILING
+	/* Send to peer this rank and device (for profiling). */
+	conn_msg->rank = nccl_ofi_prof_get_local_rank();
+	conn_msg->dev_id = static_cast<uint32_t>(this->rdma_endpoint_get_device()->dev_id);
+#endif
 }
 
 /*
@@ -5979,6 +6072,10 @@ nccl_net_ofi_rdma_send_comm::nccl_net_ofi_rdma_send_comm()
 	nccl_ofi_reqs_fl = nullptr;
 	local_comm_id = 0;
 	remote_comm_id = 0;
+#if HAVE_PROFILING
+	remote_rank = UINT32_MAX;
+	remote_dev_id = UINT32_MAX;
+#endif
 	next_msg_seq_num = 0;
 	num_rails = 0;
 	num_control_rails = 0;
@@ -6124,6 +6221,8 @@ static int rma_write_impl(nccl_net_ofi_send_comm *send_comm, void* src, size_t s
 
 	ep = (nccl_net_ofi_rdma_ep_t *)s_comm->ep.get();
 	assert(ep != NULL);
+
+	NCCL_OFI_PROF_ACTIVE_COMM(s_comm->nccl_comm_id, s_comm->dev_id);
 
 	std::lock_guard eplock(ep->ep_lock);
 
