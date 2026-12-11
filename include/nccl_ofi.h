@@ -699,6 +699,9 @@ public:
 	 * as this comm exists. */
 	std::shared_ptr<nccl_net_ofi_ep_t> ep;
 	int dev_id;
+
+	/* NCCL communicator id (for profiling) */
+	uint64_t nccl_comm_id = 0;
 };
 
 /**

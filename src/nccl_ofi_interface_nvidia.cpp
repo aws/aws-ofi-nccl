@@ -9,6 +9,7 @@
 
 #include "nccl_ofi.h"
 #include "nccl_ofi_api.h"
+#include "tracing_impl/nccl_ofi_profiling.h"
 
 // With ncclNet_v11_t the NCCL core may initialize network plugin multiple times per
 // new NCCL API communicator. However, our current plugin implementation assumes the plugin
@@ -17,6 +18,30 @@
 // reference counter can be removed.
 static unsigned int netRefCount = 0;
 static std::mutex netMutex;
+
+/*
+ * Helper structs for passing the NCCL communicator id (for profiling).
+ */
+struct nccl_ofi_net_ctx_v11 {
+	ncclNetCommConfig_v11_t config;
+	uint64_t nccl_comm_id;
+};
+struct nccl_ofi_net_ctx_v12 {
+	ncclNetCommConfig_v12_t config;
+	uint64_t nccl_comm_id;
+};
+
+/* connect_v11/v12 cast ctx to ncclNetCommConfig_vXX_t *, so config must be first. */
+static_assert(offsetof(nccl_ofi_net_ctx_v11, config) == 0,
+	      "config must be the first member of nccl_ofi_net_ctx_v11");
+static_assert(offsetof(nccl_ofi_net_ctx_v12, config) == 0,
+	      "config must be the first member of nccl_ofi_net_ctx_v12");
+
+/* listen_v11 is shared by the v11 and v12 plugin tables and reads
+ * nccl_comm_id through the v11 layout. */
+static_assert(offsetof(nccl_ofi_net_ctx_v11, nccl_comm_id) ==
+		      offsetof(nccl_ofi_net_ctx_v12, nccl_comm_id),
+	      "listen_v11 reads nccl_comm_id from a v12 context; layouts must match");
 
 
 static void atexit_handler()
@@ -91,9 +116,10 @@ static ncclResult_t init_v11(void** ctx, uint64_t commId, ncclNetCommConfig_v11_
 	// being passed only once when each communicator is initialized. Before we support per communicator
 	// context, to be compatiable with ncclNet_v10 behavior, we store the config in the context pointer
 	// and pass it to the connect function.
-	ncclNetCommConfig_v11_t* net_config = (ncclNetCommConfig_v11_t*)malloc(sizeof(ncclNetCommConfig_v11_t));
+	nccl_ofi_net_ctx_v11* net_config = (nccl_ofi_net_ctx_v11*)malloc(sizeof(nccl_ofi_net_ctx_v11));
 	if (net_config == NULL) return ncclSystemError;
-	net_config->trafficClass = config->trafficClass;
+	net_config->nccl_comm_id = commId;
+	net_config->config.trafficClass = config->trafficClass;
 	*ctx = net_config;
 
 	if (netRefCount++ > 0) return ncclSuccess;
@@ -399,7 +425,12 @@ static ncclResult_t listen_v5(int dev_id, void *handle, void **lComm)
 static ncclResult_t listen_v11(void *ctx, int dev, void *handle, void **listenComm)
 {
 	/* use the default access and resource domains */
-	return nccl_net_ofi_listen(dev, handle, listenComm, 0, 0);
+	ncclResult_t res = nccl_net_ofi_listen(dev, handle, listenComm, 0, 0);
+	if (res == ncclSuccess && *listenComm != nullptr) {
+		static_cast<nccl_net_ofi_listen_comm *>(*listenComm)->nccl_comm_id =
+			reinterpret_cast<nccl_ofi_net_ctx_v11 *>(ctx)->nccl_comm_id;
+	}
+	return res;
 }
 
 
@@ -452,7 +483,12 @@ static ncclResult_t connect_v11(void* ctx, int dev, void* handle,
 				void** sendComm, ncclNetDeviceHandle_v11_t** sendDevComm)
 {
 	ncclNetCommConfig_v11_t* config = (ncclNetCommConfig_v11_t*)ctx;
-	return nccl_net_ofi_connect(dev, handle, sendComm, config->trafficClass, 0, 0);
+	ncclResult_t res = nccl_net_ofi_connect(dev, handle, sendComm, config->trafficClass, 0, 0);
+	if (res == ncclSuccess && *sendComm != nullptr) {
+		static_cast<nccl_net_ofi_send_comm *>(*sendComm)->nccl_comm_id =
+			reinterpret_cast<nccl_ofi_net_ctx_v11 *>(config)->nccl_comm_id;
+	}
+	return res;
 }
 
 
@@ -625,9 +661,10 @@ static ncclResult_t init_v12(void **ctx, uint64_t commId, ncclNetCommConfig_v12_
 {
 	std::lock_guard lock(netMutex);
 	nccl_net_ofi_net_api_version = 12;
-	ncclNetCommConfig_v12_t *net_config = (ncclNetCommConfig_v12_t *)malloc(sizeof(ncclNetCommConfig_v12_t));
+	nccl_ofi_net_ctx_v12 *net_config = (nccl_ofi_net_ctx_v12 *)malloc(sizeof(nccl_ofi_net_ctx_v12));
 	if (net_config == NULL) return ncclSystemError;
-	net_config->trafficClass = config->trafficClass;
+	net_config->nccl_comm_id = commId;
+	net_config->config.trafficClass = config->trafficClass;
 	*ctx = net_config;
 
 	if (netRefCount++ > 0) return ncclSuccess;
@@ -679,7 +716,12 @@ static ncclResult_t connect_v12(void *ctx, int dev, void *handle,
 				void **sendComm, ncclNetDeviceHandle_v12_t **sendDevComm)
 {
 	ncclNetCommConfig_v12_t *config = (ncclNetCommConfig_v12_t *)ctx;
-	return nccl_net_ofi_connect(dev, handle, sendComm, config->trafficClass, 0, 0);
+	ncclResult_t res = nccl_net_ofi_connect(dev, handle, sendComm, config->trafficClass, 0, 0);
+	if (res == ncclSuccess && *sendComm != nullptr) {
+		static_cast<nccl_net_ofi_send_comm *>(*sendComm)->nccl_comm_id =
+		reinterpret_cast<nccl_ofi_net_ctx_v12 *>(config)->nccl_comm_id;
+	}
+	return res;
 }
 
 
