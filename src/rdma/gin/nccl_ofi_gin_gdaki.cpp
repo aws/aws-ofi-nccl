@@ -23,6 +23,9 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <numeric>
+#include <optional>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -154,31 +157,44 @@ static ncclResult_t nccl_ofi_gin_gdaki_get_properties(int dev, ncclNetProperties
 }
 
 /*
- * Allgather every endpoint address of one context in a SINGLE collective.
+ * GDAKI posts through its own endpoints and never reads the shared rail
+ * addresses, so its connect() skips inserting them.
+ */
+static ncclResult_t nccl_ofi_gin_gdaki_listen(void *ctx, int dev, void *handle, void **listenComm)
+{
+	ncclResult_t ret = nccl_ofi_gin_listen(ctx, dev, handle, listenComm);
+	if (ret == ncclSuccess) {
+		auto *l_comm = static_cast<nccl_ofi_rdma_gin_listen_comm *>(*listenComm);
+		l_comm->insert_rail_addrs = false;
+	}
+	return ret;
+}
+
+/*
+ * Allgather every endpoint address of every context in a SINGLE collective.
  *
- * `eps` lists this rank's endpoints for the context in slot order
+ * `eps` lists this rank's endpoints in context-major then slot-major order
  * (slot 0 = data EP, slots 1..global_n_sc = sc EPs). A nullptr slot is an
  * endpoint this rank does not have (asymmetric counts): it contributes a
  * zero-filled address so peers that DO have an endpoint at that slot still
  * exchange correctly. The collective is called once with a per-rank record
- * of all slots, instead of one allgather per endpoint.
+ * of every context's slots.
  *
- * Returns a buffer of nranks * total_slots * ep_addr_len bytes laid out
- * rank-major then slot-major:
- *   addr(peer, slot) = &buf[(peer * total_slots + slot) * ep_addr_len]
- * Each poster endpoint's gdaki_target_addressing::populate() consumes this
- * buffer directly to build its [total_slots * nranks] target table.
+ * Returns a rank-major buffer containing each rank's context-major,
+ * slot-major record. Each poster endpoint's
+ * gdaki_target_addressing::populate() consumes its context's slice to build
+ * its [total_slots * nranks] target table.
  *
  * Throws std::runtime_error on fi_getname / allgather failure.
  */
 /**
  * Run one of createContext's setup allgathers.
  *
- * createContext performs 1 + 2*effective_rails + nContexts of these in series,
- * every one of which waits on all peers, so each is a place the job can hang if
- * a peer dies. all_gather() polls the communicator's abort token and returns
- * -ECANCELED when it fires; say so in the message, since the application is the
- * one that aborted and only the log needs to tell the two apart.
+ * createContext performs two of these in series, every one of which waits on
+ * all peers, so each is a place the job can hang if a peer dies. all_gather()
+ * polls the communicator's abort token and returns -ECANCELED when it fires;
+ * say so in the message, since the application is the one that aborted and
+ * only the log needs to tell the two apart.
  */
 static void gdaki_setup_allgather(nccl_ofi_rdma_gin_put_comm *put_comm, void *data, size_t size,
 				  const std::string &what)
@@ -218,54 +234,37 @@ static std::vector<uint8_t> allgather_ep_addrs_batched(
 	return all;
 }
 
-/*
- * Exchange each rank's (nSignals, nCounters) for this context across the
- * team and derive the asymmetric-count quantities the rest of
- * createContext needs. Ranks are NOT required to request the same counts.
- *
- * Fills ctx->global_n_sc = max over ranks of max(nSignals, nCounters),
- * which sizes the per-poster target table (total_slots = 1 +
- * global_n_sc) and the per-context endpoint-address allgather.
- *
- * Throws std::runtime_error on allgather failure.
- */
-static void exchange_signal_counter_counts(nccl_ofi_gin_gdaki_context *ctx,
-					    nccl_ofi_rdma_gin_put_comm *put_comm,
-					    int nranks, int rank)
-{
-	/* allGather a 2-int record {nSignals, nCounters} per rank. Each rank
-	 * fills its own slot; the collective fills the rest. */
-	std::vector<int32_t> counts(nranks * 2, 0);
-	counts[rank * 2 + 0] = ctx->nSignals;
-	counts[rank * 2 + 1] = ctx->nCounters;
-	gdaki_setup_allgather(put_comm, counts.data(), 2 * sizeof(int32_t),
-			      "allgather of signal/counter counts");
-
-	ctx->global_n_sc = 0;
-	for (int p = 0; p < nranks; p++) {
-		const int p_nSignals = counts[p * 2 + 0];
-		const int p_nCounters = counts[p * 2 + 1];
-		ctx->global_n_sc = std::max(ctx->global_n_sc,
-					    std::max(p_nSignals, p_nCounters));
-	}
-}
+/* Fixed-size first-round record. All ranks exchange their signal/counter
+ * counts and every used rail's scratch address and rkey together. */
+struct gdaki_setup_record {
+	int32_t nSignals;
+	int32_t nCounters;
+	uint64_t scratch_addrs[NCCL_OFI_GDAKI_MAX_RAILS];
+	uint32_t scratch_rkeys[NCCL_OFI_GDAKI_MAX_RAILS];
+};
 
 /*
- * Allocate the per-context signal-only scratch buffer, register it on each
- * used rail's domain, and allgather (addr, rkey) per rail across ranks.
- * Each rail's results are stored in rail_shared[r] so the device handle for
- * a context on rail r points directly at that rail's [nranks] arrays.
+ * Allocate the per-context signal-only scratch buffer and register it on each
+ * used rail's domain. Exchange every rail's addressing together with each
+ * rank's (nSignals, nCounters), then derive the asymmetric-count quantities
+ * the rest of createContext needs. Ranks are NOT required to request the same
+ * counts. Each rail's results are stored in rail_shared[r] so the device
+ * handle for a context on rail r points directly at that rail's [nranks]
+ * arrays.
  *
  * The kernel uses this for net.signal()-style writes that have no payload
  * (hasWins=false, bytes=0) — EFA still needs a registered remote address
  * to bump the receiver's FI_REMOTE_WRITE counter.
  *
+ * Fills ctx->global_n_sc = max over ranks of max(nSignals, nCounters), which
+ * sizes the per-poster target table and the endpoint-address allgather.
+ *
  * Throws std::runtime_error on any libfabric / allgather failure; the
  * caller's catch handler unwinds via the ctx's RAII members.
  */
-static void setup_scratch_buffer(nccl_ofi_gin_gdaki_context *ctx,
-				 nccl_ofi_rdma_gin_put_comm *put_comm,
-				 int nranks, int rank)
+static void setup_scratch_and_counts(nccl_ofi_gin_gdaki_context *ctx,
+				     nccl_ofi_rdma_gin_put_comm *put_comm,
+				     int nranks, int rank)
 {
 	constexpr size_t kScratchBytes = sizeof(uint64_t);
 	ctx->scratch_buf = calloc(1, kScratchBytes);
@@ -275,9 +274,12 @@ static void setup_scratch_buffer(nccl_ofi_gin_gdaki_context *ctx,
 	ctx->scratch_local_addr = (uint64_t)ctx->scratch_buf;
 
 	auto &domain = put_comm->get_resources().get_ep().get_domain();
+	gdaki_setup_record local_record = {};
+	local_record.nSignals = ctx->nSignals;
+	local_record.nCounters = ctx->nCounters;
 
-	/* Register the shared scratch buffer on each used rail's domain,
-	 * allgather per-rail, and populate GPU buffers. */
+	/* Register the shared scratch buffer on each used rail's domain and
+	 * collect the local addressing in the first allgather record. */
 	for (uint16_t r = 0; r < ctx->effective_rails; r++) {
 		struct fid_domain *dom_r = domain.get_ofi_domain(r).get();
 		if (dom_r == nullptr) {
@@ -301,22 +303,29 @@ static void setup_scratch_buffer(nccl_ofi_gin_gdaki_context *ctx,
 				") failed: " + std::string(fi_strerror(-mret)));
 		}
 		rs.scratch_lkey = (uint32_t)fi_mr_key(rs.scratch_mr);
+		local_record.scratch_addrs[r] = ctx->scratch_local_addr;
+		local_record.scratch_rkeys[r] = rs.scratch_lkey;
+	}
 
-		std::vector<uint64_t> scratch_all_addrs(nranks, 0);
-		std::vector<uint32_t> scratch_all_rkeys(nranks, 0);
-		scratch_all_addrs[rank] = ctx->scratch_local_addr;
-		scratch_all_rkeys[rank] = rs.scratch_lkey;
+	std::vector<gdaki_setup_record> all_records(nranks, gdaki_setup_record {});
+	all_records[rank] = local_record;
+	gdaki_setup_allgather(put_comm, all_records.data(), sizeof(gdaki_setup_record),
+			      "allgather of scratch addressing and signal/counter counts");
 
-		gdaki_setup_allgather(put_comm, scratch_all_addrs.data(), sizeof(uint64_t),
-				      "scratch allgather addrs (rail " + std::to_string(r) + ")");
-		gdaki_setup_allgather(put_comm, scratch_all_rkeys.data(), sizeof(uint32_t),
-				      "scratch allgather rkeys (rail " + std::to_string(r) + ")");
+	ctx->global_n_sc = 0;
+	for (int p = 0; p < nranks; p++) {
+		ctx->global_n_sc = std::max(
+			ctx->global_n_sc,
+			std::max(all_records[p].nSignals, all_records[p].nCounters));
+	}
 
+	for (uint16_t r = 0; r < ctx->effective_rails; r++) {
+		auto &rs = *ctx->rail_shared[r];
 		rs.scratch_remote_addrs_buf.allocate(nranks);
 		rs.scratch_remote_rkeys_buf.allocate(nranks);
-		for (int i = 0; i < nranks; i++) {
-			rs.scratch_remote_addrs_buf.host[i] = scratch_all_addrs[i];
-			rs.scratch_remote_rkeys_buf.host[i] = scratch_all_rkeys[i];
+		for (int p = 0; p < nranks; p++) {
+			rs.scratch_remote_addrs_buf.host[p] = all_records[p].scratch_addrs[r];
+			rs.scratch_remote_rkeys_buf.host[p] = all_records[p].scratch_rkeys[r];
 		}
 		rs.scratch_remote_addrs_buf.commit();
 		rs.scratch_remote_rkeys_buf.commit();
@@ -512,15 +521,36 @@ static void populate_dev_handle(nccl_ofi_gin_gdaki_dev_handle &h,
 	h.putvalue_slot_size       = (uint32_t)ctx->putvalue_slot_size;
 }
 
-/* `backend_version` must already be validated by the caller; see
- * createContext_v14. */
+/* `peers`: the ranks to resolve; no value means every rank. */
 static ncclResult_t nccl_ofi_gin_gdaki_createContext(void *collComm, ncclGinConfig_v13_t *config,
 						     int backend_version,
+						     std::optional<std::span<const int>> peers,
 						     void **ginCtx,
 						     ncclNetDeviceHandle_v11_t **devHandle)
 {
 	if (collComm == nullptr || config == nullptr || ginCtx == nullptr || devHandle == nullptr) {
 		NCCL_OFI_WARN("gin GDAKI: createContext received NULL argument");
+		return ncclInvalidArgument;
+	}
+
+	/*
+	 * backendVersion selects the efa-dp-direct QP/CQ device-struct layout
+	 * that NCCL was built to drive. NCCL picks it from efaGdaBackendMinVersions[]
+	 * and passes it here; the plugin must build exactly that layout or refuse.
+	 * Building a layout NCCL did not request would hand its kernel a struct it
+	 * drives with the wrong field offsets -> silent memory corruption.
+	 *
+	 * backendVersion 1 selects the original efa-dp-direct layout;
+	 * backendVersion 2 selects the version-1 layout.
+	 */
+	if (backend_version < NCCL_OFI_GDAKI_MIN_BACKEND_VERSION ||
+	    backend_version > NCCL_OFI_GDAKI_MAX_BACKEND_VERSION) {
+		NCCL_OFI_WARN("gin GDAKI: unsupported backendVersion %d "
+			      "(plugin supports %d..%d); refusing rather than "
+			      "building a mismatched device struct",
+			      backend_version,
+			      NCCL_OFI_GDAKI_MIN_BACKEND_VERSION,
+			      NCCL_OFI_GDAKI_MAX_BACKEND_VERSION);
 		return ncclInvalidArgument;
 	}
 
@@ -598,6 +628,14 @@ static ncclResult_t nccl_ofi_gin_gdaki_createContext(void *collComm, ncclGinConf
 	ncclNetDeviceHandle_v11_t *dev_handle_out = nullptr;
 
 	try {
+		/* The v14 table has no peer array: resolve every rank. */
+		std::vector<int> all_ranks;
+		if (!peers.has_value()) {
+			all_ranks.resize(nranks);
+			std::iota(all_ranks.begin(), all_ranks.end(), 0);
+			peers = all_ranks;
+		}
+
 		/*
 		 * Step 1: Reuse the proxy plugin's libfabric domains, one per
 		 * rail (EFA NIC).
@@ -721,29 +759,25 @@ static ncclResult_t nccl_ofi_gin_gdaki_createContext(void *collComm, ncclGinConf
 		 * Step 3: Allocate the signal-only scratch buffer once per
 		 * createContext (not per logical ctx). Shared across all ctxs
 		 * on this rank. Registered on each used rail's domain (one MR /
-		 * lkey per rail), and all_gathered so remote ranks can target it.
+		 * lkey per rail). Its addressing and every rank's signal/counter
+		 * counts are exchanged together in the first allgather.
 		 */
-		setup_scratch_buffer(ctx.get(), put_comm, nranks, rank);
+		setup_scratch_and_counts(ctx.get(), put_comm, nranks, rank);
 
 		/*
-		 * Step 3b: Exchange each rank's (nSignals, nCounters) so we can
-		 * support asymmetric counts. Derives global_n_sc (max over ranks
-		 * of max(nSignals, nCounters)).
-		 */
-		exchange_signal_counter_counts(ctx.get(), put_comm, nranks, rank);
-
-		/*
+		 * Step 3b: The first exchange derives global_n_sc (max over ranks
+		 * of max(nSignals, nCounters)) so asymmetric counts are supported.
+		 *
 		 * Per-context loop: build (data EP + sc EPs + counter/signal
 		 * handle arrays) for each logical context. The dev_handles[]
 		 * slots are filled in a second loop below, after the PutValue
 		 * pool is allocated and slice bases are assigned.
 		 *
 		 * local_n_sc  = this rank's sc-endpoint count.
-		 * global_n_sc = max over ranks; every rank must run this many
-		 *               collective allgather rounds (a surplus round
-		 *               contributes a zero address), and it is the
-		 *               sc-endpoint span of every poster's target
-		 *               target table.
+		 * global_n_sc = max over ranks; every rank contributes this many
+		 *               endpoint slots to the second allgather. A surplus
+		 *               slot contains a zero address, and global_n_sc is
+		 *               the sc-endpoint span of every poster's target table.
 		 */
 		constexpr size_t ep_addr_len = MAX_EP_ADDR;
 		const int local_n_sc = std::max(config->nSignals, config->nCounters);
@@ -752,15 +786,18 @@ static ncclResult_t nccl_ofi_gin_gdaki_createContext(void *collComm, ncclGinConf
 			backend_version >= NCCL_OFI_GDAKI_BACKEND_VERSION_2
 				? NCCL_OFI_GDAKI_PUTVALUE_SLOT_SIZE
 				: 0;
-		/* Endpoint slot layout within one context's batched allgather:
-		 * slot 0 = data EP, slots [1, 1+global_n_sc) = sc EPs. A rank
-		 * with fewer than global_n_sc sc EPs leaves the surplus slots
-		 * as nullptr (zero address). This is also the target-slot layout
-		 * of each poster's target addressing table. */
+		/* Endpoint slot layout within each context's part of the batched
+		 * allgather: slot 0 = data EP, slots [1, 1+global_n_sc) = sc EPs.
+		 * A rank with fewer than global_n_sc sc EPs leaves the surplus slots
+		 * as nullptr (zero address). This is also the target-slot layout of
+		 * each poster's target addressing table. */
 		const size_t total_slots = 1 + (size_t)global_n_sc;
+		std::vector<struct fid_ep *> eps;
+		eps.reserve((size_t)nContexts * total_slots);
+
 		for (int ctx_id = 0; ctx_id < nContexts; ctx_id++) {
-			/* One allgather per context runs below, so check between
-			 * contexts as well: an abort raised while an earlier
+			/* One allgather runs after every context is built, so check
+			 * between contexts as well: an abort raised while an earlier
 			 * context was being built should not open the rest. */
 			if (OFI_UNLIKELY(put_comm->get_abort_token().requested())) {
 				throw std::runtime_error("communicator aborted during context " +
@@ -811,17 +848,7 @@ static ncclResult_t nccl_ofi_gin_gdaki_createContext(void *collComm, ncclGinConf
 			ctx->pvdata[ctx_id]->open(
 				ofi_domain, proxy_info, gda_ops, FI_WRITE, putvalue_inline_size);
 
-			/*
-			 * Step 5: Exchange ALL of this ctx's endpoint addresses in a
-			 * SINGLE collective (data EP + every sc slot), instead of one
-			 * allgather per endpoint. The allgather is collective, so the
-			 * per-rank record covers global_n_sc sc slots even when this
-			 * rank created fewer; surplus slots are nullptr (zero address)
-			 * and peers skip them. ctx ctx_id on rank A pairs with ctx
-			 * ctx_id on rank B for cross-rank symmetric communication.
-			 */
-			std::vector<struct fid_ep *> eps;
-			eps.reserve(total_slots);
+			/* Context-major, then target-slot-major within this rank's record. */
 			eps.push_back(ctx->data[ctx_id]->base.endpoint.ep); /* slot 0 = data EP */
 			for (int i = 0; i < global_n_sc; i++) {
 				/* slots 1..global_n_sc: this rank's sc EP if it has one
@@ -830,44 +857,67 @@ static ncclResult_t nccl_ofi_gin_gdaki_createContext(void *collComm, ncclGinConf
 					? ctx->sc_endpoints[ctx_id][i]->base.endpoint.ep
 					: nullptr);
 			}
-			std::vector<uint8_t> all_addrs = allgather_ep_addrs_batched(
-				eps, put_comm, nranks, rank, ep_addr_len);
+		}
 
-			/*
-			 * Step 6: Target addressing. Every poster endpoint
-			 * (the data EP and all local sc EPs — any may post a
-			 * Put/PutValue) builds one [total_slots * nranks] table that
-			 * resolves, through its OWN AV, every peer endpoint slot:
-			 *     slot 0       -> peer's data EP (plain put / counter-only
-			 *                     "quiet sink" target — no FI_REMOTE_WRITE)
-			 *     slot 1 + s   -> peer's sc EP s (signal id s target,
-			 *                     whose FI_REMOTE_WRITE the GIN waitSignal
-			 *                     observes)
-			 * The device side selects the slot per write: 0 for a plain
-			 * or counter-only put, 1+signalId for a signalling put. A
-			 * (slot, peer) a peer doesn't expose (asymmetric counts) is a
-			 * zero address, skipped by populate(); a correct caller never
-			 * directs a signalId at a peer that did not create it.
-			 *
-			 * populate() consumes the peer-major all_addrs buffer
-			 * directly (addr(peer, slot) = all_addrs[(peer*total_slots +
-			 * slot)...]) and transposes it into the targetSlot-major
-			 * device table.
-			 */
+		/*
+		 * Step 5: Exchange ALL contexts' endpoint addresses in a SINGLE
+		 * collective (data EP + every sc slot for every context). The
+		 * per-rank record covers global_n_sc sc slots even when this rank
+		 * created fewer; surplus slots are nullptr (zero address) and peers
+		 * skip them. ctx ctx_id on rank A pairs with ctx ctx_id on rank B
+		 * for cross-rank symmetric communication.
+		 */
+		std::vector<uint8_t> all_context_addrs = allgather_ep_addrs_batched(
+			eps, put_comm, nranks, rank, ep_addr_len);
+		const size_t context_addr_bytes = total_slots * ep_addr_len;
+		const size_t rank_addr_bytes = (size_t)nContexts * context_addr_bytes;
+
+		/*
+		 * Step 6: Target addressing. Every poster endpoint
+		 * (the data EP and all local sc EPs — any may post a
+		 * Put/PutValue) builds one [total_slots * nranks] table that
+		 * resolves, through its OWN AV, every peer endpoint slot:
+		 *     slot 0       -> peer's data EP (plain put / counter-only
+		 *                     "quiet sink" target — no FI_REMOTE_WRITE)
+		 *     slot 1 + s   -> peer's sc EP s (signal id s target,
+		 *                     whose FI_REMOTE_WRITE the GIN waitSignal
+		 *                     observes)
+		 * The device side selects the slot per write: 0 for a plain
+		 * or counter-only put, 1+signalId for a signalling put. A
+		 * (slot, peer) a peer doesn't expose (asymmetric counts) is a
+		 * zero address, skipped by populate(); a correct caller never
+		 * directs a signalId at a peer that did not create it.
+		 *
+		 * Each context's peer-major slice is copied from the combined
+		 * rank-major exchange before populate() transposes it into the
+		 * targetSlot-major device table.
+		 */
+		for (int ctx_id = 0; ctx_id < nContexts; ctx_id++) {
+			const uint16_t rail_id = (uint16_t)(ctx_id % num_rails);
+			struct fi_efa_ops_gda *gda_ops = gda_ops_rail[rail_id];
+			std::vector<uint8_t> all_addrs(nranks * context_addr_bytes);
+			for (int p = 0; p < nranks; p++) {
+				std::copy_n(all_context_addrs.data() +
+						    (size_t)p * rank_addr_bytes +
+						    (size_t)ctx_id * context_addr_bytes,
+					    context_addr_bytes,
+					    all_addrs.data() + (size_t)p * context_addr_bytes);
+			}
+
 			ctx->data[ctx_id]->populate(ctx->backend_version, gda_ops,
 						    all_addrs, ep_addr_len,
-						    (int)total_slots, nranks);
+						    (int)total_slots, nranks, *peers);
 			/* pvdata's target table resolves the same peer target slots as
 			 * data (through its own AV), so signalled PutValue can address the
 			 * peer sc EP and no-signal PutValue the peer data EP. */
 			ctx->pvdata[ctx_id]->populate(ctx->backend_version, gda_ops,
 						      all_addrs, ep_addr_len,
-						      (int)total_slots, nranks);
+						      (int)total_slots, nranks, *peers);
 			for (int i = 0; i < local_n_sc; i++) {
 				ctx->sc_endpoints[ctx_id][i]->populate(
 					ctx->backend_version, gda_ops,
 					all_addrs, ep_addr_len,
-					(int)total_slots, nranks);
+					(int)total_slots, nranks, *peers);
 			}
 
 			/* Build this rank's own counter/signal handle arrays from
@@ -1263,27 +1313,6 @@ static ncclResult_t nccl_ofi_gin_gdaki_createContext_v14(void *collComm, ncclGin
 		return ncclInvalidArgument;
 	}
 
-	/*
-	 * backendVersion selects the efa-dp-direct QP/CQ device-struct layout
-	 * that NCCL was built to drive. NCCL picks it from efaGdaBackendMinVersions[]
-	 * and passes it here; the plugin must build exactly that layout or refuse.
-	 * Building a layout NCCL did not request would hand its kernel a struct it
-	 * drives with the wrong field offsets -> silent memory corruption.
-	 *
-	 * backendVersion 1 selects the original efa-dp-direct layout;
-	 * backendVersion 2 selects the version-1 layout.
-	 */
-	if (config->backendVersion < NCCL_OFI_GDAKI_MIN_BACKEND_VERSION ||
-	    config->backendVersion > NCCL_OFI_GDAKI_MAX_BACKEND_VERSION) {
-		NCCL_OFI_WARN("gin GDAKI: unsupported backendVersion %d "
-			      "(plugin supports %d..%d); refusing rather than "
-			      "building a mismatched device struct",
-			      config->backendVersion,
-			      NCCL_OFI_GDAKI_MIN_BACKEND_VERSION,
-			      NCCL_OFI_GDAKI_MAX_BACKEND_VERSION);
-		return ncclInvalidArgument;
-	}
-
 	ncclGinConfig_v13_t config_v13;
 	memset(&config_v13, 0, sizeof(config_v13));
 	config_v13.nSignals = config->nSignals;
@@ -1292,7 +1321,7 @@ static ncclResult_t nccl_ofi_gin_gdaki_createContext_v14(void *collComm, ncclGin
 	config_v13.queueDepth = config->queueDepth;
 	config_v13.trafficClass = config->trafficClass;
 	return nccl_ofi_gin_gdaki_createContext(collComm, &config_v13,
-						config->backendVersion, ginCtx,
+						config->backendVersion, std::nullopt, ginCtx,
 						devHandle);
 }
 
@@ -1302,7 +1331,7 @@ NCCL_OFI_EXPORT_SYMBOL ncclGin_v14_t ncclGinPlugin_v14 = {
 	.devices = nccl_ofi_gin_devices,
 	.getGinProperties = nccl_ofi_gin_gdaki_getGinProperties_v14,
 	.getProperties = nccl_ofi_gin_gdaki_get_properties,
-	.listen = nccl_ofi_gin_listen,
+	.listen = nccl_ofi_gin_gdaki_listen,
 	.connect = nccl_ofi_gin_connect_v14,
 	.createContext = nccl_ofi_gin_gdaki_createContext_v14,
 	.regMrSym = nccl_ofi_gin_gdaki_regMrSym,
@@ -1322,7 +1351,7 @@ NCCL_OFI_EXPORT_SYMBOL ncclGin_v14_t ncclGinPlugin_v14 = {
  *   - connect() takes an abortFlag, which this backend stores on the put_comm
  *     so every setup collective it owns can be interrupted;
  *   - ncclGinConfig replaces rankStride with peerArray/peerArrayCount, which
- *     this backend does not act on yet (it addresses every peer).
+ *     name the peers that this rank sends to.
  * NCCL probes the tables in the order v15, v14, v13 and uses the first it
  * finds, so this one supersedes ncclGinPlugin_v14 above on NCCL 2.32.4+.
  */
@@ -1353,20 +1382,18 @@ static ncclResult_t nccl_ofi_gin_gdaki_createContext_v15(void *collComm, ncclGin
 		return ncclInvalidArgument;
 	}
 
-	/* Every field this backend acts on is shared with v14, so hand it the v14
-	 * config and let it do the backendVersion check in one place. peerArray /
-	 * peerArrayCount name the peers NCCL wants connected; GDAKI connects the
-	 * whole communicator and so does not act on them, exactly as it did not
-	 * act on the rankStride they replace. */
-	ncclGinConfig_v14_t config_v14;
-	memset(&config_v14, 0, sizeof(config_v14));
-	config_v14.nSignals = config->nSignals;
-	config_v14.nCounters = config->nCounters;
-	config_v14.nContexts = config->nContexts;
-	config_v14.queueDepth = config->queueDepth;
-	config_v14.trafficClass = config->trafficClass;
-	config_v14.backendVersion = config->backendVersion;
-	return nccl_ofi_gin_gdaki_createContext_v14(collComm, &config_v14, ginCtx, devHandle);
+	ncclGinConfig_v13_t config_v13;
+	memset(&config_v13, 0, sizeof(config_v13));
+	config_v13.nSignals = config->nSignals;
+	config_v13.nCounters = config->nCounters;
+	config_v13.nContexts = config->nContexts;
+	config_v13.queueDepth = config->queueDepth;
+	config_v13.trafficClass = config->trafficClass;
+	/* NCCL passes a null pointer with a count of 0 for an empty list. */
+	const std::span<const int> peers(config->peerArray, (size_t)config->peerArrayCount);
+	return nccl_ofi_gin_gdaki_createContext(collComm, &config_v13,
+						config->backendVersion, peers, ginCtx,
+						devHandle);
 }
 
 NCCL_OFI_EXPORT_SYMBOL ncclGin_v15_t ncclGinPlugin_v15 = {
@@ -1375,7 +1402,7 @@ NCCL_OFI_EXPORT_SYMBOL ncclGin_v15_t ncclGinPlugin_v15 = {
 	.devices = nccl_ofi_gin_devices,
 	.getGinProperties = nccl_ofi_gin_gdaki_getGinProperties_v15,
 	.getProperties = nccl_ofi_gin_gdaki_get_properties,
-	.listen = nccl_ofi_gin_listen,
+	.listen = nccl_ofi_gin_gdaki_listen,
 	.connect = nccl_ofi_gin_connect,
 	.createContext = nccl_ofi_gin_gdaki_createContext_v15,
 	.regMrSym = nccl_ofi_gin_gdaki_regMrSym,

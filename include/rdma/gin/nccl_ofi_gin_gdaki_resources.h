@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -270,15 +271,16 @@ public:
 	 * EPs. For each (slot, peer) this inserts the address into THIS
 	 * endpoint's AV, queries the (ahn, qpn, qkey) tuple, and stores it
 	 * targetSlot-major at [slot * nranks + peer]. Absent slots (a peer
-	 * with fewer sc EPs leaves a zero address) are skipped; the entry
-	 * stays 0 and is never addressed (a correct caller never directs a
-	 * signalId at a peer that did not create it). Commits the three
-	 * tables to GPU memory.
+	 * with fewer sc EPs leaves a zero address) and ranks not in `peers`
+	 * are skipped; their entries hold 0xFFFF, 0, 0 and are never
+	 * addressed (a correct caller never directs a signalId at a peer that
+	 * did not create it). Commits the three tables to GPU memory.
 	 */
 	void populate(gdaki_fi_endpoint &endpoint,
 		      const std::vector<uint8_t> &all_addrs,
 		      size_t ep_addr_len, int total_slots, int nranks,
-		      struct fi_efa_ops_gda *gda_ops);
+		      struct fi_efa_ops_gda *gda_ops,
+		      std::span<const int> peers);
 };
 
 /**
@@ -532,7 +534,8 @@ public:
 	 */
 	void populate(int backend_version, struct fi_efa_ops_gda *gda_ops,
 		      const std::vector<uint8_t> &all_addrs,
-		      size_t ep_addr_len, int total_slots, int nranks);
+		      size_t ep_addr_len, int total_slots, int nranks,
+		      std::span<const int> peers);
 };
 
 /**
@@ -583,7 +586,8 @@ public:
 	 */
 	void populate(int backend_version, struct fi_efa_ops_gda *gda_ops,
 		      const std::vector<uint8_t> &all_addrs,
-		      size_t ep_addr_len, int total_slots, int nranks);
+		      size_t ep_addr_len, int total_slots, int nranks,
+		      std::span<const int> peers);
 
 	/**
 	 * Stash the PutValue slot pool slice base for this endpoint.
@@ -655,7 +659,8 @@ public:
 	 */
 	void populate(int backend_version, struct fi_efa_ops_gda *gda_ops,
 		      const std::vector<uint8_t> &all_addrs,
-		      size_t ep_addr_len, int total_slots, int nranks);
+		      size_t ep_addr_len, int total_slots, int nranks,
+		      std::span<const int> peers);
 };
 
 /**

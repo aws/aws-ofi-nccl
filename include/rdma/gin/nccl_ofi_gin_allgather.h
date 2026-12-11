@@ -6,6 +6,7 @@
 #define NCCL_OFI_RDMA_GIN_ALLGATHER_H
 
 #include <memory>
+#include <vector>
 
 #include "nccl_ofi.h"
 #include "nccl_ofi_gin_base.h"
@@ -30,10 +31,11 @@ using nccl_ofi_gin_ring_recv_comm =
  */
 class nccl_ofi_gin_allgather_comm {
 private:
-	/* Deregisters one of all_gather()'s buffer registrations on every exit.
-	 * deregMr() needs the comm the buffer was registered on as well as the
-	 * handle, and a unique_ptr deleter only receives the handle, so it
-	 * carries the comm. */
+	/* Deregisters one of the staging-buffer registrations when the allgather
+	 * comm is destroyed. deregMr() needs the comm the buffer was registered on
+	 * as well as the handle, and a unique_ptr deleter only receives the handle,
+	 * so it carries the comm. The handles are declared last, so each is
+	 * deregistered before its buffer and transport comm are destroyed. */
 	struct mr_deregistrar {
 		void *comm;
 		void operator()(nccl_net_ofi_mr_handle_t *mhandle) const;
@@ -41,17 +43,30 @@ private:
 
 	using mr_ptr = std::unique_ptr<nccl_net_ofi_mr_handle_t, mr_deregistrar>;
 
+	/* Setup records are capped at one MiB per rank, enough for more than
+	 * 18,000 MAX_EP_ADDR endpoint addresses. */
+	static constexpr size_t buffer_size = 1024 * 1024;
+
 	nccl_ofi_gin_ring_send_comm s_comm;
 	nccl_ofi_gin_ring_recv_comm r_comm;
+	std::vector<uint8_t> send_buffer;
+	std::vector<uint8_t> recv_buffer;
+	mr_ptr smhandle;
+	mr_ptr rmhandle;
 	size_t rank;
 	size_t nranks;
 	nccl_ofi_gin_abort_token abort;
+
+	int register_buffers();
 
 public:
 	nccl_ofi_gin_allgather_comm(nccl_ofi_gin_ring_send_comm s_comm_arg,
 				    nccl_ofi_gin_ring_recv_comm r_comm_arg, size_t rank_arg,
 				    size_t nranks_arg, nccl_ofi_gin_abort_token abort_arg = {})
-	    : s_comm(std::move(s_comm_arg)), r_comm(std::move(r_comm_arg)), rank(rank_arg),
+	    : s_comm(std::move(s_comm_arg)), r_comm(std::move(r_comm_arg)),
+	      send_buffer(buffer_size), recv_buffer(buffer_size),
+	      smhandle(nullptr, mr_deregistrar{s_comm.get()}),
+	      rmhandle(nullptr, mr_deregistrar{r_comm.get()}), rank(rank_arg),
 	      nranks(nranks_arg), abort(abort_arg)
 	{
 	}

@@ -63,6 +63,10 @@ public:
 	int connect(nccl_net_ofi_conn_handle_t *handles[], int nranks, int rank,
 		    nccl_ofi_gin_put_comm_t **gin_comm_out,
 		    nccl_ofi_gin_abort_token abort) override;
+
+	/* GDAKI never reads the shared rail addresses, so its listen clears this
+	 * and connect() skips rank_map and the address-vector inserts. */
+	bool insert_rail_addrs = true;
 };
 
 /**

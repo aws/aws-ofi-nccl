@@ -262,10 +262,12 @@ int nccl_ofi_rdma_gin_listen_comm::connect(nccl_net_ofi_conn_handle_t *handles[]
 
 	gin_comm->rank_comms.resize(nranks);
 
-	/* Pre-allocate rank_map vectors for direct fi_addr_t indexing.
-	 * UINT32_MAX serves as "not populated" sentinel. */
-	for (int r = 0; r < num_rails; ++r) {
-		gin_comm->rank_map[r].assign(nranks, UINT32_MAX);
+	if (insert_rail_addrs) {
+		/* Pre-allocate rank_map vectors for direct fi_addr_t indexing.
+		 * UINT32_MAX serves as "not populated" sentinel. */
+		for (int r = 0; r < num_rails; ++r) {
+			gin_comm->rank_map[r].assign(nranks, UINT32_MAX);
+		}
 	}
 
 	/**
@@ -289,6 +291,10 @@ int nccl_ofi_rdma_gin_listen_comm::connect(nccl_net_ofi_conn_handle_t *handles[]
 		const gin_connect_handle &gin_handle = all_handles[i];
 		nccl_ofi_gin_peer_rank_info &remote_rank_comm = gin_comm->rank_comms[i];
 		remote_rank_comm.comm_id = gin_handle.comm_id;
+
+		if (!insert_rail_addrs) {
+			continue;
+		}
 
 		for (int r = 0; r < num_rails; ++r) {
 			ret = rail_addr_insert(gin_ep.get_rail(r), gin_handle.ep_names[r],

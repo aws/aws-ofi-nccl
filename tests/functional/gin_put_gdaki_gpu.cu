@@ -16,7 +16,12 @@
  * destination address is allgathered out-of-band over MPI to keep the
  * test free of plugin-internal mhandle reach-through.
  *
- * Run with at least 2 MPI ranks on an EFA (GDA-capable) provider.
+ * Run with at least 2 MPI ranks on an EFA (GDA-capable) provider. With 3 or
+ * more ranks the test then creates a second context with peer arrays: ranks 0
+ * and 1 list {0, 1}, rank 2 lists no rank, every other rank lists itself.
+ * Rank 0 must resolve ranks 0 and 1 and hold 0xFFFF, 0, 0 for rank 2, and
+ * rank 2 must hold 0xFFFF, 0, 0 for every rank. A write from rank 0 to rank 2
+ * must fail with INVALID_AH and write no data.
  */
 
 #include "functional_test.h"
@@ -155,6 +160,11 @@ int main(int argc, char *argv[])
 	ginConfig.queueDepth = 64;
 	ginConfig.trafficClass = -1;
 	ginConfig.backendVersion = 2;
+	/* Address every rank: a zeroed peer array names no peer. */
+	std::vector<int> peers(nranks);
+	for (int i = 0; i < nranks; i++) peers[i] = i;
+	ginConfig.peerArray = peers.data();
+	ginConfig.peerArrayCount = nranks;
 
 	void *proxyCtx = nullptr;
 	ncclNetDeviceHandle_v11_t *devHandle = nullptr;
@@ -299,6 +309,101 @@ int main(int argc, char *argv[])
 		}
 		NCCL_OFI_INFO(NCCL_NET, "R1: %s", ok ? "PASS" : "FAIL");
 		if (!ok) local_pass = 0;
+	}
+
+	if (nranks >= 3) {
+		OFINCCLCHECK(extGin->destroyContext(proxyCtx));
+		if (rank < 2) {
+			peers = {0, 1};
+		} else if (rank == 2) {
+			peers.clear();
+		} else {
+			peers = {rank};
+		}
+		ginConfig.peerArray = peers.empty() ? nullptr : peers.data();
+		ginConfig.peerArrayCount = (int)peers.size();
+		OFINCCLCHECK(extGin->createContext(collComm, &ginConfig, &proxyCtx, &devHandle));
+		auto *dev_h = reinterpret_cast<nccl_ofi_gin_gdaki_dev_handle *>(devHandle->handle);
+		CUDACHECK(cudaMemset(dst_gpu, 0, BUF_SIZE));
+		MPI_Barrier(MPI_COMM_WORLD);
+
+		if (rank == 0 || rank == 2) {
+			/* Slot 0 rows of the data endpoint for ranks 0 to 2. Rank 0
+			 * lists ranks 0 and 1; rank 2 lists no rank. */
+			nccl_ofi_gin_gdaki_dev_handle h = {};
+			CUDACHECK(cudaMemcpy(&h, dev_h, sizeof(h), cudaMemcpyDeviceToHost));
+			uint16_t ah[3], qpn[3];
+			uint32_t qkey[3];
+			CUDACHECK(cudaMemcpy(ah, h.data.target_address_handles, sizeof(ah),
+					     cudaMemcpyDeviceToHost));
+			CUDACHECK(cudaMemcpy(qpn, h.data.target_remote_qpns, sizeof(qpn),
+					     cudaMemcpyDeviceToHost));
+			CUDACHECK(cudaMemcpy(qkey, h.data.target_qkey, sizeof(qkey),
+					     cudaMemcpyDeviceToHost));
+			for (int p = 0; p < 3; p++) {
+				const bool listed = (rank == 0 && p < 2);
+				const bool ok = listed
+					? (ah[p] != 0xFFFF && qpn[p] != 0)
+					: (ah[p] == 0xFFFF && qpn[p] == 0 && qkey[p] == 0);
+				NCCL_OFI_INFO(NCCL_NET,
+					      "R%d: peerArray row R%d ah=0x%x qpn=%u qkey=%u (%s)",
+					      rank, p, ah[p], qpn[p], qkey[p],
+					      ok ? "PASS" : "FAIL");
+				if (!ok) local_pass = 0;
+			}
+		}
+
+		if (rank == 0) {
+			uint8_t *d_status = nullptr, *d_byte = nullptr;
+			uint32_t *d_done = nullptr;
+			CUDACHECK(cudaMalloc(&d_status, 3));
+			CUDACHECK(cudaMalloc(&d_byte, 3));
+			CUDACHECK(cudaMalloc(&d_done, sizeof(uint32_t)));
+			for (int tgt = 1; tgt <= 2; tgt++) {
+				gin_put_gpu_kernel<<<1, 1>>>(
+					dev_h, tgt, all_dst_addrs[tgt], all_rkeys[tgt],
+					(uint64_t)src_gpu, src_lkey, (uint32_t)BUF_SIZE,
+					/*max_iters=*/100000000, d_status, d_byte + 1, d_byte + 2,
+					d_done);
+				CUDACHECK(cudaDeviceSynchronize());
+				uint8_t status = 0;
+				uint32_t done = 0;
+				CUDACHECK(cudaMemcpy(&status, d_status, 1, cudaMemcpyDeviceToHost));
+				CUDACHECK(cudaMemcpy(&done, d_done, sizeof(done),
+						     cudaMemcpyDeviceToHost));
+				const uint8_t want = (tgt == 1)
+					? EFA_IO_COMP_STATUS_OK
+					: EFA_IO_COMP_STATUS_LOCAL_ERROR_INVALID_AH;
+				NCCL_OFI_INFO(NCCL_NET,
+					      "R0: peerArray write to R%d done=%u status=%u",
+					      tgt, done, status);
+				if (!done || status != want) {
+					NCCL_OFI_WARN("R0: peerArray write to R%d: want status %u",
+						      tgt, want);
+					local_pass = 0;
+				}
+			}
+			CUDACHECK(cudaFree(d_status));
+			CUDACHECK(cudaFree(d_byte));
+			CUDACHECK(cudaFree(d_done));
+		}
+
+		MPI_Barrier(MPI_COMM_WORLD);
+		if (rank == 1 || rank == 2) {
+			/* Rank 1 is listed and gets the data; rank 2 is not and gets none. */
+			const uint8_t want = (rank == 1) ? PATTERN : 0;
+			std::vector<uint8_t> verify(BUF_SIZE);
+			CUDACHECK(cudaMemcpy(verify.data(), dst_gpu, BUF_SIZE,
+					     cudaMemcpyDeviceToHost));
+			for (size_t i = 0; i < BUF_SIZE; i++) {
+				if (verify[i] != want) {
+					NCCL_OFI_WARN("R%d: peerArray byte %zu: 0x%02x != 0x%02x",
+						      rank, i, verify[i], want);
+					local_pass = 0;
+					break;
+				}
+			}
+		}
 	}
 
 	OFINCCLCHECK(extGin->deregMrSym(collComm, src_mhandle));
