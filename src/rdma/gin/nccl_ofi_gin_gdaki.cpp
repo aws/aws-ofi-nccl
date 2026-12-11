@@ -999,13 +999,16 @@ static ncclResult_t nccl_ofi_gin_gdaki_closeColl(void *collComm)
 }
 
 /*
- * GDAKI regMrSymDmaBuf: build the registration cache key, then run the shared
+ * GDAKI regMrSymBase: build the registration cache key, then run the shared
  * core registration (comm->regMrSymDmaBufCommon) under the endpoint lock with
  * no GDRCopy — signals are delivered GPU-side via HW counters, and GDRCopy
  * cannot pin multi-segment VMM allocations. (The proxy path adds GDRCopy on top
  * of the same core.)
+ *
+ * This only registers the memory. It does not build the GDAKI device handle;
+ * see nccl_ofi_gin_gdaki_regMrSymDmaBuf.
  */
-static ncclResult_t nccl_ofi_gin_gdaki_regMrSymDmaBuf(void *collComm, void *data, size_t size,
+static ncclResult_t nccl_ofi_gin_gdaki_regMrSymBase(void *collComm, void *data, size_t size,
 						int type, uint64_t offset, int fd, uint64_t mrFlags,
 						void **mhandle, void **ginHandle)
 {
@@ -1035,11 +1038,11 @@ static ncclResult_t nccl_ofi_gin_gdaki_regMrSymDmaBuf(void *collComm, void *data
 }
 
 /*
- * GDAKI regMrSym:
+ * GDAKI regMrSymDmaBuf (also backs regMrSym, with fd = -1):
  *
- *   1. Call the shared proxy regMrSym. Because createContext opens the
- *      GDAKI endpoint on the same fid_domain that the proxy plugin
- *      registered the MR on, the resulting keys are directly usable
+ *   1. Call regMrSymBase to register the memory (without GDRCopy). Because
+ *      createContext opens the GDAKI endpoint on the same fid_domain that
+ *      regMrSymBase registers the MR on, the resulting keys are directly usable
  *      on the GDAKI endpoint; no second registration is needed.
  *   2. Reach through the plugin mhandle to obtain the underlying fid_mr*.
  *   3. Query the local key via gda_ops->get_mr_lkey().
@@ -1051,19 +1054,20 @@ static ncclResult_t nccl_ofi_gin_gdaki_regMrSymDmaBuf(void *collComm, void *data
  *      for remote RDMA writes.
  *
  * The device-visible handle owns no libfabric resources — the underlying
- * fid_mr is owned by the proxy regMrSym path and torn down by its dereg.
+ * fid_mr is owned by the regMrSymBase registration and torn down by the
+ * shared deregMrSym.
  * We stash it on the mhandle's gin_device_handle field so deregMrSym can
  * free it with only the mhandle: NCCL's ncclGinDeregister does not pass
  * ginHandle back to deregMrSym.
  */
-static ncclResult_t nccl_ofi_gin_gdaki_regMrSym(void *collComm, void *data, size_t size,
-						int type, uint64_t mrFlags,
+static ncclResult_t nccl_ofi_gin_gdaki_regMrSymDmaBuf(void *collComm, void *data, size_t size,
+						int type, uint64_t offset, int fd, uint64_t mrFlags,
 						void **mhandle, void **ginHandle)
 {
-	/* Step 1: delegate to the GDAKI regMrSymDmaBuf (skips GDRCopy) for the
+	/* Step 1: delegate to regMrSymBase (skips GDRCopy) for the
 	 * actual memory registration and per-peer rkey allgather. */
-	ncclResult_t nret = nccl_ofi_gin_gdaki_regMrSymDmaBuf(collComm, data, size, type,
-						  0, -1, mrFlags, mhandle, ginHandle);
+	ncclResult_t nret = nccl_ofi_gin_gdaki_regMrSymBase(collComm, data, size, type,
+						  offset, fd, mrFlags, mhandle, ginHandle);
 	if (nret != ncclSuccess) {
 		return nret;
 	}
@@ -1077,7 +1081,7 @@ static ncclResult_t nccl_ofi_gin_gdaki_regMrSym(void *collComm, void *data, size
 		num_rails = NCCL_OFI_GDAKI_MAX_RAILS;
 	}
 
-	/* Step 2: reach through the plugin mhandle. The proxy regMrSym has
+	/* Step 2: reach through the plugin mhandle. regMrSymBase has
 	 * registered this window's memory on every rail's domain, so
 	 * sym->local_handle->get_mr(r) is the fid_mr on rail r and
 	 * sym->remote_mr[i].mr_key[r] is peer i's rkey on rail r. */
@@ -1205,6 +1209,17 @@ static ncclResult_t nccl_ofi_gin_gdaki_regMrSym(void *collComm, void *data, size
 	return ncclSuccess;
 }
 
+/*
+ * GDAKI regMrSym: the non-DMA-BUF form of nccl_ofi_gin_gdaki_regMrSymDmaBuf.
+ */
+static ncclResult_t nccl_ofi_gin_gdaki_regMrSym(void *collComm, void *data, size_t size,
+						int type, uint64_t mrFlags,
+						void **mhandle, void **ginHandle)
+{
+	return nccl_ofi_gin_gdaki_regMrSymDmaBuf(collComm, data, size, type, 0, -1,
+						 mrFlags, mhandle, ginHandle);
+}
+
 static ncclResult_t nccl_ofi_gin_gdaki_deregMrSym(void *collComm, void *mhandle)
 {
 	/* Free the GDAKI device-visible per-rail handle block and its host
@@ -1291,7 +1306,7 @@ NCCL_OFI_EXPORT_SYMBOL ncclGin_v14_t ncclGinPlugin_v14 = {
 	.connect = nccl_ofi_gin_connect_v14,
 	.createContext = nccl_ofi_gin_gdaki_createContext_v14,
 	.regMrSym = nccl_ofi_gin_gdaki_regMrSym,
-	.regMrSymDmaBuf = nccl_ofi_gin_regMrSymDmaBuf,
+	.regMrSymDmaBuf = nccl_ofi_gin_gdaki_regMrSymDmaBuf,
 	.deregMrSym = nccl_ofi_gin_gdaki_deregMrSym,
 	.destroyContext = nccl_ofi_gin_gdaki_destroyContext,
 	.closeColl = nccl_ofi_gin_gdaki_closeColl,
@@ -1364,7 +1379,7 @@ NCCL_OFI_EXPORT_SYMBOL ncclGin_v15_t ncclGinPlugin_v15 = {
 	.connect = nccl_ofi_gin_connect,
 	.createContext = nccl_ofi_gin_gdaki_createContext_v15,
 	.regMrSym = nccl_ofi_gin_gdaki_regMrSym,
-	.regMrSymDmaBuf = nccl_ofi_gin_regMrSymDmaBuf,
+	.regMrSymDmaBuf = nccl_ofi_gin_gdaki_regMrSymDmaBuf,
 	.deregMrSym = nccl_ofi_gin_gdaki_deregMrSym,
 	.destroyContext = nccl_ofi_gin_gdaki_destroyContext,
 	.closeColl = nccl_ofi_gin_gdaki_closeColl,
