@@ -532,6 +532,7 @@ int nccl_ofi_rdma_gin_put_comm::regMrSymDmaBufCommon(nccl_ofi_mr_ckey_ref ckey, 
 		if (ret != 0) {
 			return ret;
 		}
+		deregistered_signal_bases.erase(data_ptr);
 		mr_handle_map.insert(std::make_pair(data_ptr,
 						   nccl_ofi_rdma_gin_mr_map_entry{mr_handle, 1}));
 	}
@@ -596,6 +597,7 @@ int nccl_ofi_rdma_gin_put_comm::deregMrSymLocked(nccl_ofi_rdma_gin_symm_mr_handl
 		mr_handle->signal_segs.clear();
 	}
 
+	deregistered_signal_bases.insert(it->first);
 	mr_handle_map.erase(it);
 
 	delete mr_handle->local_handle;
@@ -1783,6 +1785,21 @@ int nccl_ofi_rdma_gin_put_comm::retire_completed_peer_iput_ops(uint32_t peer_ran
 			if (OFI_UNLIKELY(ret != 0)) {
 				return ret;
 			}
+			this->get_resources().return_req_to_pool(req);
+			continue;
+		}
+
+		/* The window of this signal is deregistered, so no reader is left.
+		   Consume the op so that its ACK request is still answered. */
+		if (OFI_UNLIKELY(!deregistered_signal_bases.empty() &&
+				 deregistered_signal_bases.count(reinterpret_cast<void *>(
+					 req->metadata.signal_base_address)) != 0)) {
+			ack_requested = ack_requested || req->is_ack_requested;
+			rank_comm.rx_consumed = gin_cursor_inc(rank_comm.rx_consumed);
+			rank_comm.next_delivered_signal_seq_num =
+				(rank_comm.next_delivered_signal_seq_num + 1) & GIN_IMM_SEQ_MASK;
+			size_t n_removed = this->outstanding_iput_signal_recv_reqs.erase(map_key);
+			assert_always(n_removed == 1);
 			this->get_resources().return_req_to_pool(req);
 			continue;
 		}

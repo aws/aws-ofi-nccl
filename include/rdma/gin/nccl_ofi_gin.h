@@ -26,6 +26,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 /**
@@ -691,6 +692,11 @@ private:
 		int refcnt;
 	};
 	std::unordered_map<void *, nccl_ofi_rdma_gin_mr_map_entry> mr_handle_map;
+
+	/* Base addresses that deregMrSymLocked removed from mr_handle_map. An
+	   entry stays until the same base is registered again or the comm is
+	   destroyed. Guarded by ep_lock. */
+	std::unordered_set<void *> deregistered_signal_bases;
 
 	/* --- TIER 5: setup / teardown only --- */
 	uint32_t local_comm_id;
