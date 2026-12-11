@@ -830,6 +830,7 @@ int nccl_net_ofi_rdma_recv_comm::drain_recv_eager_queue(nccl_net_ofi_ep_t &comm_
 			rdma_recv_req *recv_data = static_cast<rdma_recv_req *>(recv_req);
 			int sub_idx = eager_match_recv(recv_req, entry->tag);
 			if (sub_idx >= 0) {
+				NCCL_OFI_PROF_RECORD_EAGER_RECV_MATCH(entry, recv_data);
 				this->eager_copy_to_sub_recv(comm_ep, recv_req, entry->rx_buff_req, sub_idx);
 				entry->handled = true;
 				bool all_consumed = true;
@@ -918,7 +919,7 @@ int nccl_net_ofi_rdma_recv_comm::handle_eager_recv(
 	recv_eager_sorted_insert(&this->recv_eager_list, new_entry);
 
 	NCCL_OFI_TRACE_EAGER_RECV(this->dev_id, rail_id, this, msg_seq_num,
-							eager_tag);
+							eager_tag, new_entry);
 
 	ret = this->drain_recv_eager_queue(comm_ep);
 
@@ -2062,6 +2063,9 @@ static int finish_connect(nccl_net_ofi_rdma_send_comm *s_comm)
 	/* Set remote comm ID to remote recv comm ID */
 	s_comm->remote_comm_id = conn_resp->comm_id;
 
+	/* Save remote rank (for profiling). */
+	s_comm->remote_rank = conn_resp->rank;
+
 	/* Initialize rails `1...num_rails-1' */
 	ret = init_send_comm_rails(s_comm, ep, dev_id,
 				   conn_resp->ep_names,
@@ -2218,6 +2222,8 @@ int nccl_net_ofi_rdma_req::test(int *done, int *size_p)
 	/* Retrieve and validate endpoint */
 	nccl_net_ofi_rdma_ep_t *ep = (nccl_net_ofi_rdma_ep_t *)base_comm->ep.get();
 	assert(ep != NULL);
+
+	NCCL_OFI_PROF_RECORD_TEST(base_comm);
 
 	std::lock_guard eplock(ep->ep_lock);
 
@@ -2386,7 +2392,9 @@ int rdma_send_req::post_eager(nccl_net_ofi_rdma_send_comm *s_comm,
 	msg.context = rdma_req_get_ofi_context(this, rail_id);
 	msg.data = this->wdata;
 
+	NCCL_OFI_PROF_RECORD_FI_SENDMSG_START(s_comm, rail_id, xfer_info->msg_size);
 	ssize_t rc = fi_sendmsg(comm_rail->local_ep, &msg, FI_REMOTE_CQ_DATA);
+	NCCL_OFI_PROF_RECORD_FI_SENDMSG_END(s_comm, rail_id, xfer_info->msg_size, (int)rc, this);
 
 	if ((rc != 0) && (rc != -FI_EAGAIN)) {
 		NCCL_OFI_WARN("fi_sendmsg (eager) failed; RC: %zd, Error: %s",
@@ -2432,6 +2440,7 @@ int rdma_send_req::post()
 		void *desc = fi_mr_desc(rail_mr_handle);
 
 		if (this->no_target_completion) {
+			NCCL_OFI_PROF_RECORD_FI_WRITE_START(s_comm, rail_id, xfer_info->msg_size);
 			ret = fi_write(comm_rail->local_ep,
 				       (void *)((uintptr_t)this->buff + xfer_info->offset),
 				       xfer_info->msg_size, desc,
@@ -2439,7 +2448,9 @@ int rdma_send_req::post()
 				       this->remote_buff_offset + xfer_info->offset,
 				       this->remote_mr_key[rail_id],
 				       rdma_req_get_ofi_context(this, rail_id));
+			NCCL_OFI_PROF_RECORD_FI_WRITE_END(s_comm, rail_id, xfer_info->msg_size, ret, this);
 		} else {
+			NCCL_OFI_PROF_RECORD_FI_WRITE_DATA_START(s_comm, rail_id, xfer_info->msg_size);
 			ret = fi_writedata(comm_rail->local_ep,
 					   (void *)((uintptr_t)this->buff + xfer_info->offset),
 					   xfer_info->msg_size, desc, this->wdata,
@@ -2447,6 +2458,7 @@ int rdma_send_req::post()
 					   this->remote_buff_offset + xfer_info->offset,
 					   this->remote_mr_key[rail_id],
 					   rdma_req_get_ofi_context(this, rail_id));
+			NCCL_OFI_PROF_RECORD_FI_WRITE_DATA_END(s_comm, rail_id, xfer_info->msg_size, ret, this);
 		}
 
 		if ((ret != 0) && (ret != -FI_EAGAIN)) {
@@ -2592,7 +2604,9 @@ int rdma_recv_req::post()
 
 	NCCL_OFI_TRACE(NCCL_NET, "Posting %zu-byte control message%s on rail %u",
 		       ctrl_msg_len, inject ? " with FI_INJECT" : "", rail_id);
+	NCCL_OFI_PROF_RECORD_FI_WRITEMSG_START(this, rail_id, ctrl_msg_len);
 	ssize_t rc = fi_writemsg(comm_rail->local_ep, &msg, inject ? FI_INJECT : 0);
+	NCCL_OFI_PROF_RECORD_FI_WRITEMSG_END(this, rail_id, (int)rc);
 
 	if (rc == 0) {
 		NCCL_OFI_TRACE_WRITE_CTRL_START(this->dev_id, rail_id, this->comm, this, this->msg_seq_num);
@@ -2753,6 +2767,7 @@ int rdma_eager_copy_req::post()
 	}
 
 	/* Skip the eager header in the bounce buffer */
+	NCCL_OFI_PROF_RECORD_EAGER_COPY_START(this, rx_rail_id, rx_data->recv_len, sub_idx);
 	uintptr_t buff_offset = (uintptr_t)rx_buff - rx_mr_handle->base_addr + NCCL_OFI_EAGER_HEADER_SIZE;
 	ssize_t rc = fi_read(comm_rail->local_ep, parent_recv_data->recvs[sub_idx].dst_buff,
 			     rx_data->recv_len, desc, comm_rail->local_addr,
@@ -2920,6 +2935,7 @@ int rdma_eager_copy_req::handle_completion(nccl_net_ofi_ep_t &ep,
 	/* Get size of received data */
 	rdma_rx_buff_req *rx_data = static_cast<rdma_rx_buff_req *>(this->eager_rx_buff_req);
 	size_t eager_size = rx_data->recv_len;
+	NCCL_OFI_PROF_RECORD_EAGER_COPY_END(this, rail_id, eager_size);
 
 	/* Check posted count and re-post rx buffer if needed */
 	ret = check_post_rx_buff_req(static_cast<nccl_net_ofi_rdma_ep_t &>(ep),
@@ -3536,6 +3552,8 @@ int nccl_net_ofi_rdma_recv_comm::recv(int n, void **buffers,
 			      NCCL_OFI_MAX_REQUESTS);
 		return ret;
 	}
+
+	NCCL_OFI_PROF_RECORD_IRECV(this);
 
 	device_id = this->dev_id;
 
@@ -4532,6 +4550,7 @@ nccl_net_ofi_rdma_recv_comm::nccl_net_ofi_rdma_recv_comm()
 	nccl_ofi_reqs_fl = nullptr;
 	local_comm_id = 0;
 	remote_comm_id = 0;
+	remote_rank = UINT32_MAX;
 	next_msg_seq_num = 0;
 	msgbuff = nullptr;
 	ctrl_buff_fl = nullptr;
@@ -4718,6 +4737,9 @@ nccl_net_ofi_rdma_req::nccl_net_ofi_rdma_req(nccl_net_ofi_rdma_req_type_t type)
 	this->size = 0;
 	this->state = NCCL_OFI_RDMA_REQ_CREATED;
 	this->elem = nullptr;
+	this->req_start_time = 0;
+	this->first_seg_complete_time = 0;
+	this->last_seg_complete_time = 0;
 }
 
 
@@ -4814,6 +4836,9 @@ static nccl_net_ofi_rdma_recv_comm *prepare_recv_comm(nccl_net_ofi_rdma_domain_t
 
 	r_comm->remote_comm_id = conn_msg->comm_id;
 	r_comm->remote_mailbox_addr = conn_msg->ctrl_addr;
+
+	/* Save remote rank (for profiling) */
+	r_comm->remote_rank = conn_msg->rank;
 
 	for (uint16_t rail_id = 0; rail_id < num_rails; rail_id++) {
 		r_comm->remote_mr_key[rail_id] = conn_msg->ctrl_mr_key[rail_id];
@@ -5015,6 +5040,9 @@ void nccl_net_ofi_rdma_ep_t::prepare_conn_resp(nccl_net_ofi_rdma_recv_comm *r_co
 		       ep_rail->local_ep_name_len);
 		rdma_ep_name->ep_name_len = ep_rail->local_ep_name_len;
 	}
+
+	/* Send to peer this rank (for profiling). */
+	conn_resp->rank = nccl_ofi_prof_get_local_rank();
 }
 
 
@@ -5673,6 +5701,9 @@ int nccl_net_ofi_rdma_send_comm::send(void *data, size_t size, int tag,
 		return ret;
 	}
 
+	/* Profile latency of isend callback. */
+	NCCL_OFI_PROF_RECORD_ISEND(s_comm);
+
 	endpoint = (nccl_net_ofi_rdma_ep_t *)s_comm->ep.get();
 	assert(endpoint != NULL);
 
@@ -5767,6 +5798,8 @@ int nccl_net_ofi_rdma_send_comm::send(void *data, size_t size, int tag,
 	/* Check if the control message for the next message is present */
 	if (!have_ctrl) {
 		if (!eager) {
+			/* Profile plugin no-send-buf event. */
+			NCCL_OFI_PROF_RECORD_NO_SEND_BUF(s_comm);
 			*base_req = NULL;
 			ret = 0;
 			goto error;
@@ -5963,6 +5996,9 @@ void nccl_net_ofi_rdma_ep_t::prepare_send_connect_message(uint32_t local_comm_id
 		conn_msg->ep_names[rail_id].ep_name_len =
 			this->rails[rail_id].local_ep_name_len;
 	}
+
+	/* Send to peer this rank (for profiling). */
+	conn_msg->rank = nccl_ofi_prof_get_local_rank();
 }
 
 /*
@@ -5979,6 +6015,7 @@ nccl_net_ofi_rdma_send_comm::nccl_net_ofi_rdma_send_comm()
 	nccl_ofi_reqs_fl = nullptr;
 	local_comm_id = 0;
 	remote_comm_id = 0;
+	remote_rank = UINT32_MAX;
 	next_msg_seq_num = 0;
 	num_rails = 0;
 	num_control_rails = 0;
