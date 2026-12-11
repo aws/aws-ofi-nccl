@@ -157,6 +157,20 @@ static ncclResult_t nccl_ofi_gin_gdaki_get_properties(int dev, ncclNetProperties
 }
 
 /*
+ * GDAKI posts through its own endpoints and never reads the shared rail
+ * addresses, so its connect() skips inserting them.
+ */
+static ncclResult_t nccl_ofi_gin_gdaki_listen(void *ctx, int dev, void *handle, void **listenComm)
+{
+	ncclResult_t ret = nccl_ofi_gin_listen(ctx, dev, handle, listenComm);
+	if (ret == ncclSuccess) {
+		auto *l_comm = static_cast<nccl_ofi_rdma_gin_listen_comm *>(*listenComm);
+		l_comm->insert_rail_addrs = false;
+	}
+	return ret;
+}
+
+/*
  * Allgather every endpoint address of every context in a SINGLE collective.
  *
  * `eps` lists this rank's endpoints in context-major then slot-major order
@@ -1302,7 +1316,7 @@ NCCL_OFI_EXPORT_SYMBOL ncclGin_v14_t ncclGinPlugin_v14 = {
 	.devices = nccl_ofi_gin_devices,
 	.getGinProperties = nccl_ofi_gin_gdaki_getGinProperties_v14,
 	.getProperties = nccl_ofi_gin_gdaki_get_properties,
-	.listen = nccl_ofi_gin_listen,
+	.listen = nccl_ofi_gin_gdaki_listen,
 	.connect = nccl_ofi_gin_connect_v14,
 	.createContext = nccl_ofi_gin_gdaki_createContext_v14,
 	.regMrSym = nccl_ofi_gin_gdaki_regMrSym,
@@ -1373,7 +1387,7 @@ NCCL_OFI_EXPORT_SYMBOL ncclGin_v15_t ncclGinPlugin_v15 = {
 	.devices = nccl_ofi_gin_devices,
 	.getGinProperties = nccl_ofi_gin_gdaki_getGinProperties_v15,
 	.getProperties = nccl_ofi_gin_gdaki_get_properties,
-	.listen = nccl_ofi_gin_listen,
+	.listen = nccl_ofi_gin_gdaki_listen,
 	.connect = nccl_ofi_gin_connect,
 	.createContext = nccl_ofi_gin_gdaki_createContext_v15,
 	.regMrSym = nccl_ofi_gin_gdaki_regMrSym,
