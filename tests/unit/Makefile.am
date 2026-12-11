@@ -31,7 +31,11 @@ noinst_PROGRAMS = \
 	platform_manager \
 	spinlock \
 	spsc_ring \
-	mpsc_ring
+	mpsc_ring \
+	gin_close_progress \
+	gin_cq_math \
+	gin_resource_registry \
+	gin_comm_id_lifecycle
 
 if WANT_PLATFORM_AWS
 noinst_PROGRAMS += aws_platform_mapper
@@ -39,6 +43,10 @@ endif
 
 base_sources = unit_test.cpp
 
+if HAVE_CUDA
+  noinst_PROGRAMS += gin_write_req
+  noinst_PROGRAMS += gin_flow_policy
+endif
 
 if !ENABLE_NEURON
   noinst_PROGRAMS += gdrcopy
@@ -71,6 +79,12 @@ platform_manager_SOURCES = $(base_sources) platform_manager.cpp
 spinlock_SOURCES = $(base_sources) spinlock.cpp
 spsc_ring_SOURCES = $(base_sources) spsc_ring.cpp
 mpsc_ring_SOURCES = $(base_sources) mpsc_ring.cpp
+gin_write_req_SOURCES = $(base_sources) gin_write_req.cpp
+gin_cq_math_SOURCES = $(base_sources) gin_cq_math.cpp
+gin_close_progress_SOURCES = $(base_sources) gin_close_progress.cpp
+gin_resource_registry_SOURCES = $(base_sources) gin_resource_registry.cpp
+gin_comm_id_lifecycle_SOURCES = $(base_sources) gin_comm_id_lifecycle.cpp
+gin_flow_policy_SOURCES = $(base_sources) gin_flow_policy.cpp
 
 TESTS = $(noinst_PROGRAMS)
 endif
