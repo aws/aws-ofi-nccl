@@ -6,6 +6,7 @@
 #define NCCL_OFI_PARAM_IMPL_H_
 
 #include <boost/preprocessor.hpp>
+#include <atomic>
 #include <cstring>
 #include <errno.h>
 #include <forward_list>
@@ -240,11 +241,16 @@ public:
 
 	T get()
 	{
+		/* set() is refused once retrieved, so val no longer changes */
+		if (OFI_LIKELY(retrieved.load(std::memory_order_acquire))) {
+			return val;
+		}
+
 		std::lock_guard l(lock);
 
 		verify_active();
 
-		retrieved = true;
+		retrieved.store(true, std::memory_order_release);
 		return val;
 	}
 
@@ -255,7 +261,7 @@ public:
 
 		verify_active();
 
-		retrieved = true;
+		retrieved.store(true, std::memory_order_release);
 		if (!string_val) {
 			string_val = ofi_nccl_param_value_to_string<T>(val);
 		}
@@ -277,7 +283,7 @@ public:
 
 		verify_active();
 
-		if (retrieved) {
+		if (retrieved.load(std::memory_order_relaxed)) {
 			NCCL_OFI_WARN("Attempt to set %s after get() called.", envname);
 			return -EINVAL;
 		}
@@ -307,7 +313,7 @@ protected:
 
 	const char *envname;
 	std::mutex lock;
-	bool retrieved;
+	std::atomic<bool> retrieved;
 	ParamSource source;
 	T val;
 	std::optional<std::string> string_val;
