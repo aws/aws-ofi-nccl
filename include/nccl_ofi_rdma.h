@@ -458,6 +458,12 @@ public:
 	/* Size of completed request */
 	size_t size;
 
+	/* Profiling */
+	uint64_t req_start_time;
+	uint64_t seg_start_time[MAX_NUM_RAILS] = {};
+	uint64_t first_seg_complete_time;
+	uint64_t last_seg_complete_time;
+
 	/* State of request */
 	nccl_net_ofi_rdma_req_state_t state;
 
@@ -581,6 +587,9 @@ public:
 	/* Comm ID provided by remote endpoint */
 	uint32_t remote_comm_id;
 
+	/* The rank of the remote endpoint (for profiling) */
+	uint32_t remote_rank;
+
 	uint16_t next_msg_seq_num;
 
 	/* For grouped receives: how many sends remain for the current msg_seq_num */
@@ -690,6 +699,7 @@ typedef struct nccl_ofi_recv_eager_entry {
 	int32_t tag;
 	size_t recv_len;  /* payload length (excluding header) */
 	bool handled;     /* true = data copied, awaiting removal at front */
+	uint64_t eager_recv_time;  /* Time of receive eager (for profiling) */
 } nccl_ofi_recv_eager_entry_t;
 
 /*
@@ -827,6 +837,9 @@ public:
 	/* Comm ID provided by remote endpoint */
 	uint32_t remote_comm_id;
 
+	/* Remote end point rank (for profiling) */
+	uint32_t remote_rank;
+
 	uint16_t next_msg_seq_num;
 
 	nccl_ofi_msgbuff *msgbuff;
@@ -930,7 +943,7 @@ public:
 	/* Freelist entry for the eager header buffer (returned on send completion) */
 	nccl_ofi_freelist::fl_entry *eager_hdr_fl_entry;
 	/* Sub-receive index within a grouped receive (encoded in immediate data) */
-	uint8_t recv_idx;
+	uint8_t recv_idx = 0;
 	/* Previous batch's size (written to the header for an off==0 send) */
 	uint8_t prev_batch_count;
 	/* This batch's eager sequence number (chain identity). Counts only
@@ -955,6 +968,10 @@ public:
 	nvtxRangeId_t trace_id;
 	nvtxRangeId_t seg_trace_id[MAX_NUM_RAILS];
 #endif
+	/* Start time/size of eager and fi_write/data per rail (for profiling) */
+	uint64_t eager_start_time = 0;
+	uint64_t fi_write_start_time[MAX_NUM_RAILS] = {};
+	size_t send_size = 0;
 
 	int free(bool dec_inflight_reqs) override;
 	int post() override;
@@ -991,6 +1008,8 @@ public:
 	nvtxRangeId_t trace_id;
 	nvtxRangeId_t write_ctrl_trace_id;
 #endif
+	/* Control message request write start time (for profiling). */
+	uint64_t ctrl_req_start_time = 0;
 
 	int free(bool dec_inflight_reqs) override;
 	int post() override;
@@ -1175,6 +1194,8 @@ typedef struct nccl_ofi_rdma_connection_info {
 	/* A comm identitifer that uniquely identifies the comm on the sender
 	   side. The receiver must use this ID when sending messages to sender */
 	uint32_t comm_id;
+	/* The rank id (for profiling) */
+	uint32_t rank;
 
 	/* Arrays of `MAX_NUM_RAILS` `nccl_ofi_rdma_ep_name_t`
 	 * structs. The member `num_rails` and `num_control_rails` indicate
@@ -1188,7 +1209,7 @@ typedef struct nccl_ofi_rdma_connection_info {
 
 } nccl_ofi_rdma_connection_info_t;
 /* Since this is a message on the wire, check that it has the expected size */
-static_assert(sizeof(nccl_ofi_rdma_connection_info_t) == 560,
+static_assert(sizeof(nccl_ofi_rdma_connection_info_t) == 568,
 			  "Wrong size for RDMA connect message");
 
 class nccl_net_ofi_rdma_listen_comm : public nccl_net_ofi_listen_comm {
