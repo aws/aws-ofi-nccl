@@ -386,6 +386,7 @@ int nccl_ofi_rdma_gin_put_comm::send_ack(nccl_ofi_rdma_gin_put_comm &gin_comm, u
 		ack_fl->entry_free(ack_elem);
 		throw;
 	}
+	gin_comm.increment_outstanding_send_reqs();
 
 	NCCL_OFI_TRACE_GIN_ACK_SEND(dev, rail_id, &gin_comm, peer_rank, rx_consumed);
 
@@ -890,6 +891,7 @@ int nccl_ofi_rdma_gin_put_comm::iputSignal(uint64_t srcOff, nccl_ofi_gin_symm_mr
 				desc, data, rank_comm.address[rail],
 				dest + xfer_info->offset, dest_remote_mr.mr_key[rail],
 				this, wr_flags);
+			increment_outstanding_send_reqs();
 
 			write_req->pending_flag = &(req->reqs_pending[rail_it]);
 #if HAVE_NVTX_TRACING || HAVE_LIBLTTNG_UST
@@ -969,6 +971,7 @@ int nccl_ofi_rdma_gin_put_comm::iputSignal(uint64_t srcOff, nccl_ofi_gin_symm_mr
 			gin_ep.get_rail(rail_id).ofi_ep.get(), rail_id, metadata_elem,
 			rank_comm.address[rail_id], metadata_fl.get(), this,
 			defer_doorbell ? (uint64_t)FI_MORE : 0);
+		increment_outstanding_send_reqs();
 
 		NCCL_OFI_TRACE_GIN_METADATA_SEND_BEGIN(dev, rail_id, sizeof(nccl_net_ofi_gin_signal_metadata_msg_t), this, dst_rank, msg_seq_num,
 						       send_req);

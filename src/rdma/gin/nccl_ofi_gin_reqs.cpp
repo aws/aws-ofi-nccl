@@ -211,6 +211,7 @@ int nccl_net_ofi_gin_sendack_req_t::post()
 nccl_net_ofi_gin_sendack_req_t::~nccl_net_ofi_gin_sendack_req_t()
 {
 	ack_fl->entry_free(ack_elem);
+	gin_comm.decrement_outstanding_send_reqs();
 }
 
 int nccl_ofi_rdma_gin_iputsignal_req::test(int *done)
@@ -299,6 +300,11 @@ int nccl_net_ofi_gin_write_req_t::handle_cq_entry(struct fi_cq_entry * /*cq_entr
 	return 0;
 }
 
+nccl_net_ofi_gin_write_req_t::~nccl_net_ofi_gin_write_req_t()
+{
+	static_cast<nccl_ofi_rdma_gin_put_comm *>(comm)->decrement_outstanding_send_reqs();
+}
+
 int nccl_net_ofi_gin_metadata_send_req_t::post()
 {
 	nccl_ofi_gin_mr_handle_t *metadata_handle =
@@ -345,6 +351,7 @@ int nccl_net_ofi_gin_metadata_send_req_t::handle_cq_entry(struct fi_cq_entry * /
 nccl_net_ofi_gin_metadata_send_req_t::~nccl_net_ofi_gin_metadata_send_req_t()
 {
 	metadata_fl->entry_free(metadata_elem);
+	static_cast<nccl_ofi_rdma_gin_put_comm *>(comm)->decrement_outstanding_send_reqs();
 }
 
 int nccl_net_ofi_gin_read_req_t::post()

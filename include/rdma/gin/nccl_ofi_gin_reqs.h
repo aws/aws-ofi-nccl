@@ -409,6 +409,8 @@ public:
 	int handle_cq_entry(struct fi_cq_entry *cq_entry_base, fi_addr_t src_addr,
 			    uint16_t rail_id) override;
 
+	virtual ~nccl_net_ofi_gin_write_req_t() override;
+
 private:
 	struct fid_ep *ep;
 	void *src;

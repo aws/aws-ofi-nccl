@@ -512,6 +512,19 @@ public:
 		return outstanding_ack_counter > 0;
 	}
 
+	void increment_outstanding_send_reqs()
+	{
+		outstanding_send_reqs++;
+	}
+	void decrement_outstanding_send_reqs()
+	{
+		outstanding_send_reqs--;
+	}
+	bool has_outstanding_send_reqs() const
+	{
+		return outstanding_send_reqs > 0;
+	}
+
 	/**
 	 * Apply an inbound rx_consumed cursor from the peer (from a standalone
 	 * ACK). Wrap-safe: only advances tx_tail when the cursor represents
@@ -663,6 +676,11 @@ private:
 	/* Count of ops coalesced onto pinned_rail_id so far. The pin rotates to
 	   the next rail after GIN_REQS_PER_DOORBELL. Guarded by ep_lock. */
 	uint32_t pinned_rail_run = 0;
+	/* Number of send requests of this comm (write, metadata send, ACK send)
+	   that exist. Each one points at this comm until it is destroyed.
+	   Incremented where the request is created, decremented in its
+	   destructor. Guarded by ep_lock. */
+	uint32_t outstanding_send_reqs = 0;
 	/* For each rail, direct-indexed table of fi_addr => peer comm rank.
 	 * Requires FI_AV_TABLE so that fi_addr_t values are dense 0-based
 	 * indices. Unused slots are set to UINT32_MAX as a sentinel. */
