@@ -17,11 +17,15 @@
  * test free of plugin-internal mhandle reach-through.
  *
  * Run with at least 2 MPI ranks on an EFA (GDA-capable) provider. With 3 or
- * more ranks the test then creates a second context with peer arrays: ranks 0
- * and 1 list {0, 1}, rank 2 lists no rank, every other rank lists itself.
+ * more ranks the test then creates a second GIN context with four logical
+ * contexts and peer arrays: ranks 0 and 1 list {0, 1}, rank 2 lists no rank,
+ * every other rank lists itself. Rank 0 creates two signals and every other
+ * rank one.
  * Rank 0 must resolve ranks 0 and 1 and hold 0xFFFF, 0, 0 for rank 2, and
- * rank 2 must hold 0xFFFF, 0, 0 for every rank. A write from rank 0 to rank 2
- * must fail with INVALID_AH and write no data.
+ * rank 2 must hold 0xFFFF, 0, 0 for every rank. Of the signal 1 rows, rank 0
+ * resolves only its own. On each rail, a listed peer's data endpoint QPN must
+ * differ between contexts. A write from rank 0 to rank 2 must fail with
+ * INVALID_AH and write no data.
  */
 
 #include "functional_test.h"
@@ -313,6 +317,10 @@ int main(int argc, char *argv[])
 
 	if (nranks >= 3) {
 		OFINCCLCHECK(extGin->destroyContext(proxyCtx));
+		ginConfig.nContexts = 4;
+		/* Rank 0 creates two signals and the other ranks one, so each context
+		 * has three endpoint slots and only rank 0 has signal 1. */
+		ginConfig.nSignals = (rank == 0) ? 2 : 1;
 		if (rank < 2) {
 			peers = {0, 1};
 		} else if (rank == 2) {
@@ -327,30 +335,71 @@ int main(int argc, char *argv[])
 		CUDACHECK(cudaMemset(dst_gpu, 0, BUF_SIZE));
 		MPI_Barrier(MPI_COMM_WORLD);
 
+		uint16_t data_qpn[4][3] = {};
+		uint32_t rail_id[4] = {};
 		if (rank == 0 || rank == 2) {
-			/* Slot 0 rows of the data endpoint for ranks 0 to 2. Rank 0
-			 * lists ranks 0 and 1; rank 2 lists no rank. */
-			nccl_ofi_gin_gdaki_dev_handle h = {};
-			CUDACHECK(cudaMemcpy(&h, dev_h, sizeof(h), cudaMemcpyDeviceToHost));
-			uint16_t ah[3], qpn[3];
-			uint32_t qkey[3];
-			CUDACHECK(cudaMemcpy(ah, h.data.target_address_handles, sizeof(ah),
-					     cudaMemcpyDeviceToHost));
-			CUDACHECK(cudaMemcpy(qpn, h.data.target_remote_qpns, sizeof(qpn),
-					     cudaMemcpyDeviceToHost));
-			CUDACHECK(cudaMemcpy(qkey, h.data.target_qkey, sizeof(qkey),
-					     cudaMemcpyDeviceToHost));
-			for (int p = 0; p < 3; p++) {
-				const bool listed = (rank == 0 && p < 2);
-				const bool ok = listed
-					? (ah[p] != NCCL_OFI_GDAKI_INVALID_AH && qpn[p] != 0)
-					: (ah[p] == NCCL_OFI_GDAKI_INVALID_AH && qpn[p] == 0 &&
-					   qkey[p] == 0);
-				NCCL_OFI_INFO(NCCL_NET,
-					      "R%d: peerArray row R%d ah=0x%x qpn=%u qkey=%u (%s)",
-					      rank, p, ah[p], qpn[p], qkey[p],
-					      ok ? "PASS" : "FAIL");
-				if (!ok) local_pass = 0;
+			/* Data endpoint rows of ranks 0 to 2 in target slots 0 to 2
+			 * (data EP, signal 0, signal 1). Rank 0 lists ranks 0 and 1;
+			 * rank 2 lists no rank. Only rank 0 has signal 1. */
+			const int nslots = 3;
+			const size_t table_len = (size_t)nslots * nranks;
+			for (int context = 0; context < ginConfig.nContexts; context++) {
+				nccl_ofi_gin_gdaki_dev_handle h = {};
+				CUDACHECK(cudaMemcpy(&h, dev_h + context, sizeof(h),
+						     cudaMemcpyDeviceToHost));
+				std::vector<uint16_t> ah(table_len), qpn(table_len);
+				std::vector<uint32_t> qkey(table_len);
+				CUDACHECK(cudaMemcpy(ah.data(), h.data.target_address_handles,
+						     table_len * sizeof(uint16_t),
+						     cudaMemcpyDeviceToHost));
+				CUDACHECK(cudaMemcpy(qpn.data(), h.data.target_remote_qpns,
+						     table_len * sizeof(uint16_t),
+						     cudaMemcpyDeviceToHost));
+				CUDACHECK(cudaMemcpy(qkey.data(), h.data.target_qkey,
+						     table_len * sizeof(uint32_t),
+						     cudaMemcpyDeviceToHost));
+				rail_id[context] = h.rail_id;
+				for (int slot = 0; slot < nslots; slot++) {
+					for (int p = 0; p < 3; p++) {
+						const size_t i = (size_t)slot * nranks + p;
+						const bool listed = (rank == 0 && p < 2) &&
+							(slot < 2 || p == 0);
+						const bool ok = listed
+							? (ah[i] != NCCL_OFI_GDAKI_INVALID_AH &&
+							   qpn[i] != 0)
+							: (ah[i] == NCCL_OFI_GDAKI_INVALID_AH &&
+							   qpn[i] == 0 && qkey[i] == 0);
+						NCCL_OFI_INFO(
+							NCCL_NET,
+							"R%d: context %d slot %d peer R%d "
+							"ah=0x%x qpn=%u qkey=%u (%s)",
+							rank, context, slot, p, ah[i], qpn[i],
+							qkey[i], ok ? "PASS" : "FAIL");
+						if (!ok) local_pass = 0;
+					}
+				}
+				for (int p = 0; p < 3; p++) data_qpn[context][p] = qpn[p];
+			}
+		}
+
+		if (rank == 0) {
+			/* Each context opens its own data endpoint, so a listed peer's
+			 * QPN differs between contexts. A QPN is unique only on one NIC,
+			 * so compare contexts on the same rail. */
+			for (int p = 0; p < 2; p++) {
+				for (int c1 = 0; c1 < ginConfig.nContexts; c1++) {
+					for (int c2 = c1 + 1; c2 < ginConfig.nContexts; c2++) {
+						if (rail_id[c1] != rail_id[c2]) continue;
+						const bool ok = data_qpn[c1][p] != data_qpn[c2][p];
+						NCCL_OFI_INFO(NCCL_NET,
+							      "R0: peer R%d contexts %d and %d "
+							      "qpn=%u and %u (%s)",
+							      p, c1, c2, data_qpn[c1][p],
+							      data_qpn[c2][p],
+							      ok ? "PASS" : "FAIL");
+						if (!ok) local_pass = 0;
+					}
+				}
 			}
 		}
 
@@ -360,28 +409,62 @@ int main(int argc, char *argv[])
 			CUDACHECK(cudaMalloc(&d_status, 3));
 			CUDACHECK(cudaMalloc(&d_byte, 3));
 			CUDACHECK(cudaMalloc(&d_done, sizeof(uint32_t)));
-			for (int tgt = 1; tgt <= 2; tgt++) {
-				gin_put_gpu_kernel<<<1, 1>>>(
-					dev_h, tgt, all_dst_addrs[tgt], all_rkeys[tgt],
-					(uint64_t)src_gpu, src_lkey, (uint32_t)BUF_SIZE,
-					/*max_iters=*/100000000, d_status, d_byte + 1, d_byte + 2,
-					d_done);
-				CUDACHECK(cudaDeviceSynchronize());
-				uint8_t status = 0;
-				uint32_t done = 0;
-				CUDACHECK(cudaMemcpy(&status, d_status, 1, cudaMemcpyDeviceToHost));
-				CUDACHECK(cudaMemcpy(&done, d_done, sizeof(done),
+			for (int context = 0; context < ginConfig.nContexts; context++) {
+				nccl_ofi_gin_gdaki_dev_handle h = {};
+				CUDACHECK(cudaMemcpy(&h, dev_h + context, sizeof(h),
 						     cudaMemcpyDeviceToHost));
-				const uint8_t want = (tgt == 1)
-					? EFA_IO_COMP_STATUS_OK
-					: EFA_IO_COMP_STATUS_LOCAL_ERROR_INVALID_AH;
-				NCCL_OFI_INFO(NCCL_NET,
-					      "R0: peerArray write to R%d done=%u status=%u",
-					      tgt, done, status);
-				if (!done || status != want) {
-					NCCL_OFI_WARN("R0: peerArray write to R%d: want status %u",
-						      tgt, want);
-					local_pass = 0;
+
+				nccl_ofi_gin_gdaki_mr_handle *src_rail_ptr = nullptr;
+				nccl_ofi_gin_gdaki_mr_handle *dst_rail_ptr = nullptr;
+				auto **src_rails = static_cast<nccl_ofi_gin_gdaki_mr_handle **>(
+					src_ginhandle);
+				auto **dst_rails = static_cast<nccl_ofi_gin_gdaki_mr_handle **>(
+					dst_ginhandle);
+				CUDACHECK(cudaMemcpy(&src_rail_ptr, src_rails + h.rail_id,
+						     sizeof(src_rail_ptr), cudaMemcpyDeviceToHost));
+				CUDACHECK(cudaMemcpy(&dst_rail_ptr, dst_rails + h.rail_id,
+						     sizeof(dst_rail_ptr), cudaMemcpyDeviceToHost));
+				std::vector<uint8_t> context_src_mr(mr_handle_bytes);
+				std::vector<uint8_t> context_dst_mr(mr_handle_bytes);
+				CUDACHECK(cudaMemcpy(context_src_mr.data(), src_rail_ptr,
+						     mr_handle_bytes, cudaMemcpyDeviceToHost));
+				CUDACHECK(cudaMemcpy(context_dst_mr.data(), dst_rail_ptr,
+						     mr_handle_bytes, cudaMemcpyDeviceToHost));
+				auto *context_src =
+					reinterpret_cast<nccl_ofi_gin_gdaki_mr_handle *>(
+						context_src_mr.data());
+				auto *context_dst =
+					reinterpret_cast<nccl_ofi_gin_gdaki_mr_handle *>(
+						context_dst_mr.data());
+
+				for (int tgt = 1; tgt <= 2; tgt++) {
+					gin_put_gpu_kernel<<<1, 1>>>(
+						dev_h + context, tgt, all_dst_addrs[tgt],
+						context_dst->peers[tgt].rkey,
+						(uint64_t)src_gpu, context_src->lkey,
+						(uint32_t)BUF_SIZE, /*max_iters=*/100000000,
+						d_status, d_byte + 1, d_byte + 2, d_done);
+					CUDACHECK(cudaDeviceSynchronize());
+					uint8_t status = 0;
+					uint32_t done = 0;
+					CUDACHECK(cudaMemcpy(&status, d_status, 1,
+							     cudaMemcpyDeviceToHost));
+					CUDACHECK(cudaMemcpy(&done, d_done, sizeof(done),
+							     cudaMemcpyDeviceToHost));
+					const uint8_t want = (tgt == 1)
+						? EFA_IO_COMP_STATUS_OK
+						: EFA_IO_COMP_STATUS_LOCAL_ERROR_INVALID_AH;
+					NCCL_OFI_INFO(
+						NCCL_NET,
+						"R0: context %d write to R%d done=%u status=%u",
+						context, tgt, done, status);
+					if (!done || status != want) {
+						NCCL_OFI_WARN(
+							"R0: context %d write to R%d: "
+							"want status %u",
+							context, tgt, want);
+						local_pass = 0;
+					}
 				}
 			}
 			CUDACHECK(cudaFree(d_status));
