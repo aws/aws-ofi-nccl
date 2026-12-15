@@ -491,17 +491,44 @@ static ncclResult_t nccl_ofi_gin_getProperties_v13(int dev, ncclNetProperties_v1
 	return ncclSuccess;
 }
 
-static ncclResult_t nccl_ofi_gin_createContext_v13(void *collComm, ncclGinConfig_v13_t *config,
-						   void **ginCtx, ncclNetDeviceHandle_v11_t **devHandle)
+static void nccl_ofi_gin_check_context_count(int nContexts)
 {
 	int max_contexts = (GIN_IMM_SEQ_MASK + 1) / NCCL_NET_MAX_REQUESTS;
-	if (config->nContexts > max_contexts) {
+	if (nContexts > max_contexts) {
 		NCCL_OFI_INFO(NCCL_INIT, "GIN: requested %d contexts exceeds max %d "
 			      "(seq space %d / max_requests %d)",
-			      config->nContexts,
+			      nContexts,
 			      max_contexts,
 			      GIN_IMM_SEQ_MASK + 1,
 			      NCCL_NET_MAX_REQUESTS);
+	}
+}
+
+/* A receiver maps the source address of each completion to a rank, so it must
+ * insert a sender before that sender's first message arrives. Each rank inserts
+ * every rank that can send to it: all ranks, or its peer list, which the API
+ * requires to be symmetric. The API does not promise that a peer waits for these
+ * inserts, so this collective keeps every rank in createContext until all ranks
+ * have done them. */
+static int nccl_ofi_gin_wait_for_peer_inserts(nccl_ofi_rdma_gin_put_comm *gin_comm)
+{
+	std::vector<uint8_t> token(static_cast<size_t>(gin_comm->get_nranks()), 0);
+	return gin_comm->get_ag_comm().all_gather(token.data(), sizeof(uint8_t));
+}
+
+static ncclResult_t nccl_ofi_gin_createContext_v13(void *collComm, ncclGinConfig_v13_t *config,
+						   void **ginCtx, ncclNetDeviceHandle_v11_t **devHandle)
+{
+	nccl_ofi_gin_check_context_count(config->nContexts);
+
+	auto *gin_comm = static_cast<nccl_ofi_rdma_gin_put_comm *>(collComm);
+	int ret = gin_comm->insert_all_peer_addresses();
+	if (ret != 0) {
+		return nccl_net_ofi_retval_translate(ret);
+	}
+	ret = nccl_ofi_gin_wait_for_peer_inserts(gin_comm);
+	if (ret != 0) {
+		return nccl_net_ofi_retval_translate(ret);
 	}
 
 	*ginCtx = collComm;
@@ -576,6 +603,28 @@ static ncclResult_t nccl_ofi_gin_iputSignal_v11(void *collComm, uint64_t srcOff,
 				       /*optFlags*/ 0, request);
 }
 
+/* v11 has no createContext, so its connect retains full-communicator insertion. */
+static ncclResult_t nccl_ofi_gin_connect_v11(void *ctx, void *handles[], int nranks, int rank,
+					     void *listenComm, void **collComm)
+{
+	ncclResult_t ret = nccl_ofi_gin_connect_v14(ctx, handles, nranks, rank, listenComm,
+						    collComm);
+	if (ret != ncclSuccess) {
+		return ret;
+	}
+
+	auto *gin_comm = static_cast<nccl_ofi_rdma_gin_put_comm *>(*collComm);
+	int insert_ret = gin_comm->insert_all_peer_addresses();
+	if (insert_ret != 0) {
+		ncclResult_t close_ret = nccl_ofi_gin_closeColl(*collComm);
+		*collComm = nullptr;
+		return close_ret != ncclSuccess
+			? close_ret
+			: nccl_net_ofi_retval_translate(insert_ret);
+	}
+	return ncclSuccess;
+}
+
 NCCL_OFI_EXPORT_SYMBOL ncclGin_v11_t ncclGinPlugin_v11 = {
 	/* Since there is no equivalent of NCCL_NET for GIN, currently we don't
 	   have name fixup depending on env var like nvidia_plugin_name_fixup().
@@ -585,7 +634,7 @@ NCCL_OFI_EXPORT_SYMBOL ncclGin_v11_t ncclGinPlugin_v11 = {
 	.devices = nccl_ofi_gin_devices,
 	.getProperties = nccl_ofi_gin_getProperties,
 	.listen = nccl_ofi_gin_listen,
-	.connect = nccl_ofi_gin_connect_v14,
+	.connect = nccl_ofi_gin_connect_v11,
 	/* createContext is only relevant for GDAKI, not proxy mode */
 	.createContext = nullptr,
 	.regMrSym = nccl_ofi_gin_regMrSym,
@@ -654,10 +703,21 @@ static ncclResult_t nccl_ofi_rma_createContext_v14(void *collComm, ncclRmaConfig
 static ncclResult_t nccl_ofi_rma_createContext_v17(void *collComm, ncclRmaConfig_v17_t *config,
 						   void **rmaCtx)
 {
-	/* Full-communicator connectivity is valid in v17, so the proxy path does not
-	 * retain or act on peerArray/peerArrayCount. */
-	return nccl_ofi_rma_createContext(collComm, config->nContexts, config->trafficClass,
-					  rmaCtx);
+	nccl_ofi_gin_check_context_count(config->nContexts);
+	auto *gin_comm = static_cast<nccl_ofi_rdma_gin_put_comm *>(collComm);
+
+	const std::span<const int> peers(config->peerArray,
+					 static_cast<size_t>(config->peerArrayCount));
+	int ret = gin_comm->insert_peer_addresses(peers);
+	if (ret != 0) {
+		return nccl_net_ofi_retval_translate(ret);
+	}
+	ret = nccl_ofi_gin_wait_for_peer_inserts(gin_comm);
+	if (ret != 0) {
+		return nccl_net_ofi_retval_translate(ret);
+	}
+	*rmaCtx = collComm;
+	return ncclSuccess;
 }
 
 /* RMA regMrSym* have no ginHandle out-param; discard it. */

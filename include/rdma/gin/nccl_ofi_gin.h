@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -101,7 +102,9 @@ struct nccl_ofi_gin_peer_rank_info {
 	/* Remote comm id */
 	uint32_t comm_id;
 
-	/* Rail addresses */
+	/* Rail addresses: exchanged at connect, inserted at createContext
+	   (FI_ADDR_NOTAVAIL until then). GDAKI never inserts them. */
+	nccl_ofi_addr ep_names[MAX_NUM_RAILS];
 	fi_addr_t address[MAX_NUM_RAILS];
 
 	/* Sender-side cursors. tx_head is the next ring-position we'll
@@ -439,6 +442,9 @@ public:
 		return ag_comm;
 	}
 
+	int insert_all_peer_addresses() EXCLUDES(get_ep_lock());
+	int insert_peer_addresses(std::span<const int> peers) EXCLUDES(get_ep_lock());
+
 	nccl_ofi_gin_abort_token get_abort_token() const
 	{
 		return ag_comm.get_abort_token();
@@ -695,6 +701,8 @@ private:
 	nccl_ofi_gin_allgather_comm ag_comm;
 
 	/* --- Private methods --- */
+
+	int insert_peer_address(int peer_rank) REQUIRES(get_ep_lock());
 
 	/**
 	 * Send a standalone ACK via fi_send to the peer carrying our

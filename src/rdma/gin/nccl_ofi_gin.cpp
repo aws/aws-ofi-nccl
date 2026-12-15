@@ -5,6 +5,7 @@
 #include "config.h"
 
 #include <mutex>
+#include <numeric>
 #include <thread>
 
 #include "rdma/gin/nccl_ofi_gin.h"
@@ -282,8 +283,9 @@ int nccl_ofi_rdma_gin_listen_comm::connect(nccl_net_ofi_conn_handle_t *handles[]
 	}
 
 	/**
-	 * Populate local lookup table with connection metadata from all remote
-	 * ranks
+	 * Retain connection metadata from all remote ranks. createContext inserts
+	 * the addresses. GDAKI resolves its peers in its own populate path and
+	 * never uses them.
 	 */
 	for (int i = 0; i < nranks; ++i) {
 		const gin_connect_handle &gin_handle = all_handles[i];
@@ -291,19 +293,61 @@ int nccl_ofi_rdma_gin_listen_comm::connect(nccl_net_ofi_conn_handle_t *handles[]
 		remote_rank_comm.comm_id = gin_handle.comm_id;
 
 		for (int r = 0; r < num_rails; ++r) {
-			ret = rail_addr_insert(gin_ep.get_rail(r), gin_handle.ep_names[r],
-					       static_cast<uint32_t>(i),
-					       remote_rank_comm.address[r], gin_comm->rank_map[r]);
-			if (ret != 0) {
-				gin_comm->get_resources().remove_comm(gin_comm->get_local_comm_id());
-				delete gin_comm;
-				return ret;
-			}
+			remote_rank_comm.ep_names[r] = gin_handle.ep_names[r];
+			remote_rank_comm.address[r] = FI_ADDR_NOTAVAIL;
 		}
 	}
 
 	(*gin_comm_out) = gin_comm;
 	return 0;
+}
+
+int nccl_ofi_rdma_gin_put_comm::insert_peer_address(int peer_rank)
+{
+	if (OFI_UNLIKELY(peer_rank < 0 || peer_rank >= nranks)) {
+		NCCL_OFI_WARN("GIN: invalid peer rank %d", peer_rank);
+		return -EINVAL;
+	}
+
+	auto &gin_ep = get_resources().get_ep();
+	auto &rank_comm = rank_comms[peer_rank];
+	for (uint16_t r = 0; r < gin_ep.get_num_rails(); ++r) {
+		if (rank_comm.address[r] != FI_ADDR_NOTAVAIL) {
+			continue;
+		}
+		int ret = rail_addr_insert(gin_ep.get_rail(r), rank_comm.ep_names[r],
+					   static_cast<uint32_t>(peer_rank),
+					   rank_comm.address[r], rank_map[r]);
+		if (ret != 0) {
+			return ret;
+		}
+	}
+	return 0;
+}
+
+int nccl_ofi_rdma_gin_put_comm::insert_peer_addresses(std::span<const int> peers)
+{
+	std::lock_guard scoped_ep_lock(get_ep_lock());
+
+	/* iflush uses the local address even when a sparse context omits self. */
+	int ret = insert_peer_address(rank);
+	if (ret != 0) {
+		return ret;
+	}
+	for (int peer : peers) {
+		ret = insert_peer_address(peer);
+		if (ret != 0) {
+			return ret;
+		}
+	}
+	return 0;
+}
+
+int nccl_ofi_rdma_gin_put_comm::insert_all_peer_addresses()
+{
+	std::vector<int> peers(nranks);
+	std::iota(peers.begin(), peers.end(), 0);
+	return insert_peer_addresses(peers);
 }
 
 int nccl_ofi_rdma_gin_put_comm::send_ack(nccl_ofi_rdma_gin_put_comm &gin_comm, uint32_t peer_rank,
