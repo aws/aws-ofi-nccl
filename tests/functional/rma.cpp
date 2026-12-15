@@ -8,6 +8,7 @@
 
 #include <assert.h>
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <vector>
 
@@ -186,31 +187,17 @@ int main(int argc, char *argv[])
 				    &collComm, &abortFlag));
 	assert(collComm != nullptr);
 
-	/* An empty peer list is valid when a context needs no RMA connectivity. */
+	/* An empty peer list is valid when a context needs no RMA connectivity. The test also
+	 * polls the CQ through this context before the sparse context exists. */
 	test_nccl_rma_config_t emptyConfig = {};
 	emptyConfig.nContexts = 1;
 	emptyConfig.trafficClass = -1;
 	void *emptyRmaCtx = nullptr;
 	OFINCCLCHECK(extRma->createContext(collComm, &emptyConfig, &emptyRmaCtx));
 	assert(emptyRmaCtx != nullptr);
-	OFINCCLCHECK(extRma->destroyContext(emptyRmaCtx));
 
-	/* This test communicates with every rank, so pass the full sorted peer list. */
-	std::vector<int> peers(nranks);
-	for (int i = 0; i < nranks; ++i) {
-		peers[i] = i;
-	}
-	test_nccl_rma_config_t rmaConfig = {};
-	rmaConfig.nContexts = 1;
-	rmaConfig.trafficClass = -1;
-	rmaConfig.peerArray = peers.data();
-	rmaConfig.peerArrayCount = nranks;
-
-	void *rmaCtx = nullptr;
-	OFINCCLCHECK(extRma->createContext(collComm, &rmaConfig, &rmaCtx));
-	assert(rmaCtx != nullptr);
-
-	/* Allocate, register, and initialize all buffers to zero. */
+	/* Register before createContext, so no regMrSym collective runs between createContext and
+	 * rank 0's first put. Allocate and initialize all buffers to zero. */
 	void *put_buff = nullptr;
 	void *put_mhandle = nullptr;
 	OFINCCLCHECK(alloc_and_reg_buff(extRma, collComm, SEND_SIZE, buffer_type, 0, &put_buff,
@@ -225,6 +212,33 @@ int main(int argc, char *argv[])
 	void *signal_mhandle = nullptr;
 	OFINCCLCHECK(alloc_and_reg_buff(extRma, collComm, sizeof(uint64_t), buffer_type, 0,
 					&signal_buf, &signal_mhandle));
+
+	/* Rank 0 communicates with every rank. The others only communicate with rank 0. */
+	std::vector<int> peers;
+	for (int i = 0; i < nranks; ++i) {
+		if (rank == 0 || i == 0) {
+			peers.push_back(i);
+		}
+	}
+	test_nccl_rma_config_t rmaConfig = {};
+	rmaConfig.nContexts = 1;
+	rmaConfig.trafficClass = -1;
+	rmaConfig.peerArray = peers.data();
+	rmaConfig.peerArrayCount = static_cast<int>(peers.size());
+
+	/* Poll the CQ before this rank inserts rank 0. If rank 0 could send before
+	 * every rank had done its inserts, its puts would arrive here from an
+	 * unknown source and the test would fail. */
+	if (rank != 0) {
+		const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+		while (std::chrono::steady_clock::now() < end) {
+			OFINCCLCHECK(extRma->rmaProgress(emptyRmaCtx));
+		}
+	}
+
+	void *rmaCtx = nullptr;
+	OFINCCLCHECK(extRma->createContext(collComm, &rmaConfig, &rmaCtx));
+	assert(rmaCtx != nullptr);
 
 	const int send_val = 42; /* arbitrary */
 	const int NUM_REQS_PER_PEER = 64;
@@ -491,6 +505,8 @@ int main(int argc, char *argv[])
 
 	OFINCCLCHECK(extRma->destroyContext(rmaCtx));
 	rmaCtx = nullptr;
+	OFINCCLCHECK(extRma->destroyContext(emptyRmaCtx));
+	emptyRmaCtx = nullptr;
 
 	OFINCCLCHECK(extRma->closeColl(collComm));
 	collComm = nullptr;
