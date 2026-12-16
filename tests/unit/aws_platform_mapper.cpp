@@ -11,6 +11,8 @@
 #include "nccl_ofi.h"
 
 #include "platform-aws.h"
+#include "nccl_ofi_api.h"
+#include "nccl_ofi_environ.h"
 
 // Test class to access protected methods
 class TestablePlatformAWS : public PlatformAWS {
@@ -19,6 +21,9 @@ public:
 	using PlatformAWS::get_platform_map;
 	using PlatformAWS::get_platform_entry;
 	using PlatformAWS::ec2_platform_data;
+#if HAVE_CUDA
+	using PlatformAWS::configure_gdrcopy;
+#endif
 };
 
 /* check that we get the expected response for all our known platforms */
@@ -143,6 +148,121 @@ static int check_ib_hca(void)
 	return ret;
 }
 
+/* check that a platform entry advertises the expected enable_gdrcopy value */
+static int check_gdrcopy_flag(const TestablePlatformAWS::ec2_platform_data *platform_data_list,
+			      const size_t len, const char *platform_type, bool expected)
+{
+	const TestablePlatformAWS::ec2_platform_data *entry =
+		TestablePlatformAWS::get_platform_entry(platform_type, platform_data_list, len);
+
+	if (NULL == entry) {
+		printf("check_gdrcopy_flag: no entry for %s\n", platform_type);
+		return 1;
+	}
+	if (entry->enable_gdrcopy != expected) {
+		printf("enable_gdrcopy for %s: got %d, expected %d\n",
+		       platform_type, (int)entry->enable_gdrcopy, (int)expected);
+		return 1;
+	}
+	return 0;
+}
+
+static int check_gdrcopy_flags(void)
+{
+	const TestablePlatformAWS::ec2_platform_data *platform_data_list;
+	size_t len;
+	int ret = 0;
+	TestablePlatformAWS platform;
+
+	platform_data_list = platform.get_platform_map(&len);
+
+	/* Opted in. */
+	ret += check_gdrcopy_flag(platform_data_list, len, "p6-b300.48xlarge", true);
+	ret += check_gdrcopy_flag(platform_data_list, len, "p7-verarubin.88xlarge", true);
+	ret += check_gdrcopy_flag(platform_data_list, len, "p7n-verarubin.88xlarge", true);
+	/* Not opted in. */
+	ret += check_gdrcopy_flag(platform_data_list, len, "p6-b200.48xlarge", false);
+	ret += check_gdrcopy_flag(platform_data_list, len, "p6e-gb200.36xlarge", false);
+	ret += check_gdrcopy_flag(platform_data_list, len, "p5en.48xlarge", false);
+	ret += check_gdrcopy_flag(platform_data_list, len, "p5.48xlarge", false);
+	ret += check_gdrcopy_flag(platform_data_list, len, "p4d.24xlarge", false);
+	ret += check_gdrcopy_flag(platform_data_list, len, "trn2.48xlarge", false);
+
+	return ret;
+}
+
+#if HAVE_CUDA
+/* Run configure_gdrcopy() with the given net API version and report whether
+ * it would add NCCL_GDRCOPY_ENABLE=1 to an environment that lacks it. */
+static bool gdrcopy_enabled_for(const TestablePlatformAWS::ec2_platform_data *entry,
+				int net_api_version)
+{
+	TestablePlatformAWS platform;
+	char **orig_env = (char **)calloc(1, sizeof(char *));
+	char **env = orig_env;
+	bool found = false;
+
+	env_manager::getInstance().reset();
+	nccl_net_ofi_net_api_version = net_api_version;
+	platform.configure_gdrcopy(entry);
+	env_manager::getInstance().update_environment(&env);
+
+	for (size_t i = 0; env[i] != NULL; i++) {
+		if (0 == strcmp(env[i], "NCCL_GDRCOPY_ENABLE=1")) {
+			found = true;
+		}
+		/* orig_env was empty, so every entry was allocated by env_manager */
+		free(env[i]);
+	}
+	if (env != orig_env) {
+		free(env);
+	}
+	free(orig_env);
+
+	env_manager::getInstance().reset();
+	nccl_net_ofi_net_api_version = 0;
+	return found;
+}
+
+/* check that GDRCopy is enabled only for opted-in platforms and only from
+ * the minimum net API version */
+static int check_gdrcopy_net_version(void)
+{
+	const TestablePlatformAWS::ec2_platform_data *platform_data_list;
+	const TestablePlatformAWS::ec2_platform_data *b300, *b200;
+	size_t len;
+	int ret = 0;
+	TestablePlatformAWS platform;
+
+	platform_data_list = platform.get_platform_map(&len);
+	b300 = TestablePlatformAWS::get_platform_entry("p6-b300.48xlarge", platform_data_list, len);
+	b200 = TestablePlatformAWS::get_platform_entry("p6-b200.48xlarge", platform_data_list, len);
+	if (b300 == NULL || b200 == NULL) {
+		printf("check_gdrcopy_net_version: missing platform entry\n");
+		return 1;
+	}
+
+	if (gdrcopy_enabled_for(b300, 12)) {
+		printf("GDRCopy enabled on p6-b300 with net API v12, expected disabled\n");
+		ret++;
+	}
+	if (!gdrcopy_enabled_for(b300, 13)) {
+		printf("GDRCopy not enabled on p6-b300 with net API v13, expected enabled\n");
+		ret++;
+	}
+	if (gdrcopy_enabled_for(b200, 13)) {
+		printf("GDRCopy enabled on p6-b200 with net API v13, expected disabled\n");
+		ret++;
+	}
+	if (gdrcopy_enabled_for(NULL, 13)) {
+		printf("GDRCopy enabled with no platform entry, expected disabled\n");
+		ret++;
+	}
+
+	return ret;
+}
+#endif
+
 static int check_known_platforms(void)
 {
 	const TestablePlatformAWS::ec2_platform_data *platform_data_list;
@@ -204,6 +324,7 @@ static TestablePlatformAWS::ec2_platform_data test_map_1[] = {
 		.default_protocol = PROTOCOL::SENDRECV,
 		.efa_hw_comp_cntr = false,
 		.default_min_stripe_size = 0,
+		.enable_gdrcopy = false,
 		.env = {},
 	},
 	{
@@ -216,6 +337,7 @@ static TestablePlatformAWS::ec2_platform_data test_map_1[] = {
 		.default_protocol = PROTOCOL::RDMA,
 		.efa_hw_comp_cntr = false,
 		.default_min_stripe_size = 0,
+		.enable_gdrcopy = false,
 		.env = {},
 	},
 };
@@ -238,6 +360,12 @@ int main(int argc, char *argv[]) {
 
 	/* verify the per-platform NCCL_IB_HCA override */
 	ret += check_ib_hca();
+
+	/* verify the per-platform GDRCopy default and its net API version gate */
+	ret += check_gdrcopy_flags();
+#if HAVE_CUDA
+	ret += check_gdrcopy_net_version();
+#endif
 
 	/* rows that are not opted in carry efa_hw_comp_cntr = false */
 	if (test_map_1[0].efa_hw_comp_cntr != false || test_map_1[1].efa_hw_comp_cntr != false) {
