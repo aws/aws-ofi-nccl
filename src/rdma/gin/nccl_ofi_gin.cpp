@@ -1036,29 +1036,43 @@ int nccl_ofi_rdma_gin_put_comm::iflush(nccl_ofi_gin_symm_mr_handle_t * /*mhandle
 	/* mhandle and dst_rank are unused — flush is a local loopback fi_read
 	   that fences all prior igets on every rail, regardless of peer or MR. */
 	auto &gin_ep = get_resources().get_ep();
-	auto *flush_host_buff = get_resources().get_flush_buff();
-	auto *flush_host_mr = get_resources().get_flush_buff_mr_handle();
+	auto *flush_fl = get_resources().get_flush_buff_fl();
 	auto *flush_gpu_mr = get_resources().get_flush_buff_gpu_mr_handle();
 	auto &self_rank_comm = rank_comms[rank];
 	const uint16_t num_rails = gin_ep.get_num_rails();
 
 	std::lock_guard scoped_ep_lock(gin_ep.ep_lock);
 
-	/* Clear host buffer slots so we can detect when the sentinel arrives */
+	/* Take a slot block owned by this flush alone, so overlapping flushes
+	   never share completion state. */
+	auto *flush_elem = flush_fl->entry_alloc();
+	if (OFI_UNLIKELY(flush_elem == nullptr)) {
+		NCCL_OFI_WARN("Failed to allocate iflush slot block");
+		return -ENOMEM;
+	}
+	auto *flush_host_mr = static_cast<nccl_ofi_gin_mr_handle_t *>(flush_elem->mr_handle);
+
+	/* Clear this block's slots so we can detect when the sentinel arrives */
 	for (uint16_t rail_id = 0; rail_id < num_rails; rail_id++) {
 		auto *slot = reinterpret_cast<volatile uint64_t *>(
-			static_cast<uint8_t *>(flush_host_buff) +
-			(NCCL_OFI_DEFAULT_CPU_CACHE_LINE_SIZE * rail_id));
+			static_cast<uint8_t *>(flush_elem->ptr) +
+			(NCCL_OFI_GIN_FLUSH_SLOT_SIZE * rail_id));
 		*slot = 0;
 	}
 
-	auto *iflush_req = get_resources().get_req_from_pool<nccl_ofi_gin_iflush_req>(
-		get_resources(), flush_host_buff, num_rails);
+	nccl_ofi_gin_iflush_req *iflush_req;
+	try {
+		iflush_req = get_resources().get_req_from_pool<nccl_ofi_gin_iflush_req>(
+			get_resources(), flush_elem, num_rails);
+	} catch (...) {
+		flush_fl->entry_free(flush_elem);
+		throw;
+	}
 
 	for (uint16_t rail_id = 0; rail_id < num_rails; rail_id++) {
-		/* Destination: per-rail slot in host flush buffer */
-		void *local_buf = static_cast<uint8_t *>(flush_host_buff) +
-				  (NCCL_OFI_DEFAULT_CPU_CACHE_LINE_SIZE * rail_id);
+		/* Destination: this flush's per-rail slot */
+		void *local_buf = static_cast<uint8_t *>(flush_elem->ptr) +
+				  (NCCL_OFI_GIN_FLUSH_SLOT_SIZE * rail_id);
 		void *desc = fi_mr_desc(flush_host_mr->get_mr(rail_id));
 
 		/* Source: local GPU flush buffer via loopback (own rank's AV entry).
@@ -1072,7 +1086,7 @@ int nccl_ofi_rdma_gin_put_comm::iflush(nccl_ofi_gin_symm_mr_handle_t * /*mhandle
 		auto *read_req = get_resources().get_req_from_pool<nccl_net_ofi_gin_read_req_t>(
 			get_resources(),
 			gin_ep.get_rail(rail_id).ofi_ep.get(),
-			local_buf, NCCL_OFI_DEFAULT_CPU_CACHE_LINE_SIZE, desc,
+			local_buf, NCCL_OFI_GIN_FLUSH_SLOT_SIZE, desc,
 			loopback_addr, remote_offset, gpu_key);
 
 		/* No pending_flag — completion detected via sentinel polling */
@@ -1084,6 +1098,18 @@ int nccl_ofi_rdma_gin_put_comm::iflush(nccl_ofi_gin_symm_mr_handle_t * /*mhandle
 		} else if (OFI_UNLIKELY(ret != 0)) {
 			NCCL_OFI_WARN("fi_read iflush failed on rail %u: %d",
 				      rail_id, ret);
+			/* Read was never posted */
+			get_resources().return_req_to_pool(read_req);
+			if (rail_id == 0) {
+				/* Nothing was posted, the block is unused */
+				flush_fl->entry_free(flush_elem);
+			} else {
+				/* Reads on earlier rails are posted or queued and
+				   may still land in the block. Leak it rather than
+				   let a later flush reuse memory a stale read can
+				   write into. */
+				NCCL_OFI_WARN("Leaking iflush slot block after partial post");
+			}
 			get_resources().return_req_to_pool(iflush_req);
 			return ret;
 		}
