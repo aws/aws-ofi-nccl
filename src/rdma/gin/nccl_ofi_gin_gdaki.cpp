@@ -23,6 +23,8 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -1037,6 +1039,9 @@ static ncclResult_t nccl_ofi_gin_gdaki_regMrSymBase(void *collComm, void *data, 
 	return ncclSuccess;
 }
 
+static void nccl_ofi_gin_gdaki_build_mr_handle(nccl_ofi_rdma_gin_put_comm *put_comm,
+					       nccl_ofi_rdma_gin_symm_mr_handle *sym, void *data);
+
 /*
  * GDAKI regMrSymDmaBuf (also backs regMrSym, with fd = -1):
  *
@@ -1073,6 +1078,44 @@ static ncclResult_t nccl_ofi_gin_gdaki_regMrSymDmaBuf(void *collComm, void *data
 	}
 
 	auto *put_comm = static_cast<nccl_ofi_rdma_gin_put_comm *>(collComm);
+
+	/* Step 2: reach through the plugin mhandle. regMrSymBase has
+	 * registered this window's memory on every rail's domain, so
+	 * sym->local_handle->get_mr(r) is the fid_mr on rail r and
+	 * sym->remote_mr[i].mr_key[r] is peer i's rkey on rail r. */
+	auto *sym = static_cast<nccl_ofi_rdma_gin_symm_mr_handle *>(*mhandle);
+
+	/* Steps 3-5 build the device handle and can fail. Step 1 has already
+	 * registered the window and all-gathered its rkeys to every peer, and
+	 * NCCL does not deregister a failed registration, so on failure we must
+	 * deregister it here before returning. */
+	try {
+		nccl_ofi_gin_gdaki_build_mr_handle(put_comm, sym, data);
+	} catch (const std::exception &e) {
+		NCCL_OFI_WARN("gin GDAKI: regMrSym failed: %s", e.what());
+		ncclResult_t dret = nccl_ofi_gin_deregMrSym(collComm, sym);
+		if (dret != ncclSuccess) {
+			NCCL_OFI_WARN("gin GDAKI: deregMrSym after failed regMrSym "
+				      "failed: %d", dret);
+		}
+		*mhandle = nullptr;
+		*ginHandle = nullptr;
+		return ncclSystemError;
+	}
+
+	*ginHandle = sym->gin_device_handle;
+	return ncclSuccess;
+}
+
+/*
+ * Steps 3-5 of nccl_ofi_gin_gdaki_regMrSymDmaBuf(): build the device-visible
+ * mr_handle block for sym and stash it on sym. Throws std::runtime_error on
+ * failure. Until the stash at the end both copies of the block are owned by
+ * the gdaki_gpu_buf, so a throw frees them.
+ */
+static void nccl_ofi_gin_gdaki_build_mr_handle(nccl_ofi_rdma_gin_put_comm *put_comm,
+					       nccl_ofi_rdma_gin_symm_mr_handle *sym, void *data)
+{
 	int nranks = put_comm->get_nranks();
 	auto &gin_ep = put_comm->get_resources().get_ep();
 	auto &domain = gin_ep.get_domain();
@@ -1080,12 +1123,6 @@ static ncclResult_t nccl_ofi_gin_gdaki_regMrSymDmaBuf(void *collComm, void *data
 	if (num_rails > NCCL_OFI_GDAKI_MAX_RAILS) {
 		num_rails = NCCL_OFI_GDAKI_MAX_RAILS;
 	}
-
-	/* Step 2: reach through the plugin mhandle. regMrSymBase has
-	 * registered this window's memory on every rail's domain, so
-	 * sym->local_handle->get_mr(r) is the fid_mr on rail r and
-	 * sym->remote_mr[i].mr_key[r] is peer i's rkey on rail r. */
-	auto *sym = static_cast<nccl_ofi_rdma_gin_symm_mr_handle *>(*mhandle);
 
 	/* Step 3: allocate the per-rail mr_handle pointer array + its
 	 * per-rail mr_handles as ONE contiguous block, GPU-resident.
@@ -1115,27 +1152,13 @@ static ncclResult_t nccl_ofi_gin_gdaki_regMrSymDmaBuf(void *collComm, void *data
 	const size_t header_size = (size_t)num_rails * sizeof(nccl_ofi_gin_gdaki_mr_handle *);
 	const size_t window_size = header_size + (size_t)num_rails * handle_size;
 
-	/* Host staging copy of the block; the device-resident copy is
-	 * allocated below and the returned ginHandle points at THAT. The
-	 * staging block holds the pointer-array header with DEVICE addresses
-	 * (so the GPU can follow rail_handles[r]) and the per-rail handles. */
-	auto *block = static_cast<uint8_t *>(calloc(1, window_size));
-	if (block == nullptr) {
-		NCCL_OFI_WARN("gin GDAKI: calloc for mr_handle array block failed");
-		return ncclSystemError;
-	}
-	auto *rail_handles = reinterpret_cast<nccl_ofi_gin_gdaki_mr_handle **>(block);
-
-	/* Device-resident copy of the whole block. The ginHandle is
-	 * GPU-dereferenced by the Put kernel, so it must live in GPU memory.
-	 * The pointer-array header inside `block` is filled with addresses
-	 * relative to dev_block so the GPU can follow rail_handles[r]. */
-	void *dev_block = nullptr;
-	if (nccl_net_ofi_gpu_mem_alloc(&dev_block, window_size) != 0) {
-		NCCL_OFI_WARN("gin GDAKI: gpu_mem_alloc for mr_handle array block failed");
-		free(block);
-		return ncclSystemError;
-	}
+	/* block.host is the host staging copy; block.dev is the device-resident
+	 * copy the returned ginHandle points at. The staging copy holds the
+	 * pointer-array header with DEVICE addresses (so the GPU can follow
+	 * rail_handles[r]) and the per-rail handles. */
+	gdaki_gpu_buf<uint8_t> block;
+	block.allocate(window_size);
+	auto *rail_handles = reinterpret_cast<nccl_ofi_gin_gdaki_mr_handle **>(block.host);
 
 	/* Step 4: populate each rail's device-visible handle (lkey + flex
 	 * peers[nranks]) into the host staging block, with rail_handles[r]
@@ -1146,20 +1169,15 @@ static ncclResult_t nccl_ofi_gin_gdaki_regMrSymDmaBuf(void *collComm, void *data
 		 * fi_open_ops is cheap (returns a static ops table). */
 		struct fid_domain *dom_r = domain.get_ofi_domain(r).get();
 		if (dom_r == nullptr) {
-			NCCL_OFI_WARN("gin GDAKI: regMrSym rail %u domain is null", r);
-			nccl_net_ofi_gpu_mem_free(dev_block);
-			free(block);
-			return ncclSystemError;
+			throw std::runtime_error("rail " + std::to_string(r) + " domain is null");
 		}
 		struct fi_efa_ops_gda *gda_ops = nullptr;
 		int ret = fi_open_ops(&dom_r->fid, FI_EFA_GDA_OPS, 0,
 				      reinterpret_cast<void **>(&gda_ops), nullptr);
 		if (ret != 0 || gda_ops == nullptr) {
-			NCCL_OFI_WARN("gin GDAKI: fi_open_ops FI_EFA_GDA_OPS on rail %u failed: %s",
-				      r, ret ? fi_strerror(-ret) : "no ops table");
-			nccl_net_ofi_gpu_mem_free(dev_block);
-			free(block);
-			return ncclSystemError;
+			throw std::runtime_error("fi_open_ops FI_EFA_GDA_OPS on rail " +
+						 std::to_string(r) + " failed: " +
+						 (ret ? fi_strerror(-ret) : "no ops table"));
 		}
 
 		struct fid_mr *mr_r = sym->local_handle->get_mr(r);
@@ -1168,11 +1186,11 @@ static ncclResult_t nccl_ofi_gin_gdaki_regMrSymDmaBuf(void *collComm, void *data
 		/* rail_handles[r] points INTO the DEVICE block (after the
 		 * pointer-array header, at the r-th handle slot), so the GPU can
 		 * follow it. The handle CONTENTS are written into the host
-		 * staging `block` at the same offset; the whole block is copied
-		 * to dev_block below. */
+		 * staging block at the same offset; the whole block is copied
+		 * to the device below. */
 		const size_t rail_off = header_size + (size_t)r * handle_size;
 		auto *gdaki_handle = reinterpret_cast<nccl_ofi_gin_gdaki_mr_handle *>(
-			block + rail_off);
+			block.host + rail_off);
 		gdaki_handle->lkey = lkey_r;
 		gdaki_handle->nranks = nranks;
 		gdaki_handle->local_addr = (uint64_t)data;
@@ -1183,7 +1201,7 @@ static ncclResult_t nccl_ofi_gin_gdaki_regMrSymDmaBuf(void *collComm, void *data
 				(uint32_t)sym->remote_mr[i].mr_key[r];
 		}
 		rail_handles[r] = reinterpret_cast<nccl_ofi_gin_gdaki_mr_handle *>(
-			static_cast<uint8_t *>(dev_block) + rail_off);
+			block.dev + rail_off);
 	}
 
 	/* Stage the host block (pointer-array header now holding DEVICE
@@ -1191,22 +1209,16 @@ static ncclResult_t nccl_ofi_gin_gdaki_regMrSymDmaBuf(void *collComm, void *data
 	 * returned ginHandle is the DEVICE block, which the Put kernel
 	 * dereferences as ((mr_handle **)win)[rail_id]; both the pointer
 	 * array and the pointed-to handles are now GPU-resident. */
-	if (nccl_net_ofi_gpu_mem_copy_host_to_device(dev_block, block,
-						     window_size) != 0) {
-		NCCL_OFI_WARN("gin GDAKI: h2d copy of mr_handle array block failed");
-		nccl_net_ofi_gpu_mem_free(dev_block);
-		free(block);
-		return ncclSystemError;
-	}
+	block.commit();
 
 	/* Stash on the mhandle so deregMrSym can free both. gin_device_handle
 	 * is GPU memory (gpu_mem_alloc); gin_device_handle_host is the plain
-	 * heap staging copy. The mhandle and these share a lifetime. */
-	sym->gin_device_handle      = dev_block;  /* GPU-visible */
-	sym->gin_device_handle_host = block;      /* host staging */
-
-	*ginHandle = dev_block;
-	return ncclSuccess;
+	 * heap staging copy. From here sym owns them, not `block`, so clear
+	 * block's pointers to stop its destructor freeing them. */
+	sym->gin_device_handle      = block.dev;   /* GPU-visible */
+	sym->gin_device_handle_host = block.host;  /* host staging */
+	block.dev = nullptr;
+	block.host = nullptr;
 }
 
 /*
