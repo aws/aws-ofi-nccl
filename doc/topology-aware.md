@@ -125,7 +125,7 @@ HOSTFILE=$(mktemp)
 HOSTFILE_TOPO=$(mktemp)
 HOSTFILE_TOPO_RMAP=$(mktemp)
 scontrol show hostnames | tee ${HOSTFILE}
-AWS_DEFAULT_REGION=<your-region>
+AWS_DEFAULT_REGION=<your-region> \
 <path-to-aws-ofi-nccl-library>/contrib/scripts/topology_aware/hostfile-topologify.py --input ${HOSTFILE} --output ${HOSTFILE_TOPO}
 (for i in $(cat ${HOSTFILE_TOPO}) ; do seq 1 ${SLURM_NTASKS_PER_NODE} | xargs -i -- echo $i ; done) > ${HOSTFILE_TOPO_RMAP}
 ```
