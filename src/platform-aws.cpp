@@ -30,6 +30,7 @@
 #include <dlfcn.h>
 
 #include "nccl_ofi.h"
+#include "nccl_ofi_api.h"
 #if HAVE_CUDA && HAVE_GDAKI
 #include "nccl_ofi_cuda.h"
 #endif
@@ -87,6 +88,10 @@
  *    InfiniBand devices. They are not connected to other nodes. To prevent
  *    NCCL's internal IB transports from using these NICs, which can fail or
  *    hang during setup, set NCCL_IB_HCA to a name that matches no device.
+ *
+ *  * Platforms with enable_gdrcopy set get NCCL_GDRCOPY_ENABLE=1, but only
+ *    when NCCL loads net API version GDRCOPY_DEFAULT_MIN_NET_API_VERSION or
+ *    later. See PlatformAWS::configure_gdrcopy().
  */
 const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 	{
@@ -99,6 +104,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.default_protocol = PROTOCOL::SENDRECV,
 		.efa_hw_comp_cntr = false,
 		.default_min_stripe_size = 0,
+		.enable_gdrcopy = false,
 		.env = {
 			{ "NCCL_BUFFSIZE", "8388608" },
 			{ "NCCL_P2P_NET_CHUNKSIZE", "524288" },
@@ -114,6 +120,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.default_protocol = PROTOCOL::SENDRECV,
 		.efa_hw_comp_cntr = false,
 		.default_min_stripe_size = 0,
+		.enable_gdrcopy = false,
 		.env = {
 			{ "NCCL_BUFFSIZE", "8388608" },
 			{ "NCCL_P2P_NET_CHUNKSIZE", "524288" },
@@ -129,6 +136,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.default_protocol = PROTOCOL::SENDRECV,
 		.efa_hw_comp_cntr = false,
 		.default_min_stripe_size = 0,
+		.enable_gdrcopy = false,
 		.env = {},
 	},
 	{
@@ -141,6 +149,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.default_protocol = PROTOCOL::SENDRECV,
 		.efa_hw_comp_cntr = false,
 		.default_min_stripe_size = 0,
+		.enable_gdrcopy = false,
 		.env = {},
 	},
 	{
@@ -153,6 +162,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.default_protocol = PROTOCOL::RDMA,
 		.efa_hw_comp_cntr = false,
 		.default_min_stripe_size = 0,
+		.enable_gdrcopy = false,
 		.env = {
 			{ "NCCL_BUFFSIZE", "8388608" },
 			{ "NCCL_P2P_NET_CHUNKSIZE", "524288" },
@@ -173,6 +183,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		 * P5en. */
 		.efa_hw_comp_cntr = true,
 		.default_min_stripe_size = 0,
+		.enable_gdrcopy = false,
 		/*
 		 * Note: Based on empirical testing, setting the
 		 * NCCL_NETDEVS_POLICY=max:1 gives optimal performance
@@ -198,6 +209,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.default_protocol = PROTOCOL::RDMA,
 		.efa_hw_comp_cntr = true,
 		.default_min_stripe_size = 0,
+		.enable_gdrcopy = false,
 		.env = {
 			{ "NCCL_BUFFSIZE", "8388608" },
 			{ "NCCL_P2P_NET_CHUNKSIZE", "524288" },
@@ -220,6 +232,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		 * P6-B300. */
 		.efa_hw_comp_cntr = true,
 		.default_min_stripe_size = 0,
+		.enable_gdrcopy = true,
 		.env = {
 			{ "NCCL_BUFFSIZE", "8388608" },
 			{ "NCCL_P2P_NET_CHUNKSIZE", "524288" },
@@ -245,6 +258,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		 * raise the minimum stripe size to 512 KiB to post fewer WQEs.
 		 */
 		.default_min_stripe_size = 512 * 1024,
+		.enable_gdrcopy = true,
 		/*
 		 * Same as p-series, except no NCCL_NVLS_CHUNKSIZE, so NCCL picks
 		 * the NVLS chunk size itself (512 KiB across EFA, 128 KiB when the
@@ -275,6 +289,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.default_protocol = PROTOCOL::RDMA,
 		.efa_hw_comp_cntr = false,
 		.default_min_stripe_size = 0,
+		.enable_gdrcopy = false,
 		.env = {
 			{ "NCCL_BUFFSIZE", "8388608" },
 			{ "NCCL_P2P_NET_CHUNKSIZE", "524288" },
@@ -293,6 +308,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.default_protocol = PROTOCOL::SENDRECV,
 		.efa_hw_comp_cntr = false,
 		.default_min_stripe_size = 0,
+		.enable_gdrcopy = false,
 		.env = {},
 	},
 	{
@@ -305,6 +321,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.default_protocol = PROTOCOL::SENDRECV,
 		.efa_hw_comp_cntr = false,
 		.default_min_stripe_size = 0,
+		.enable_gdrcopy = false,
 		.env = {
 			{ "NCCL_BUFFSIZE", "8388608" },
 			{ "NCCL_P2P_NET_CHUNKSIZE", "524288" },
@@ -320,6 +337,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.default_protocol = PROTOCOL::RDMA,
 		.efa_hw_comp_cntr = false,
 		.default_min_stripe_size = 0,
+		.enable_gdrcopy = false,
 		.env = {
 			{ "NCCL_BUFFSIZE", "8388608" },
 			{ "NCCL_P2P_NET_CHUNKSIZE", "524288" },
@@ -335,6 +353,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.default_protocol = PROTOCOL::RDMA,
 		.efa_hw_comp_cntr = false,
 		.default_min_stripe_size = 0,
+		.enable_gdrcopy = false,
 		.env = {},
 	},
 	{
@@ -347,6 +366,7 @@ const PlatformAWS::ec2_platform_data PlatformAWS::platform_data_map[] = {
 		.default_protocol = PROTOCOL::SENDRECV,
 		.efa_hw_comp_cntr = false,
 		.default_min_stripe_size = 0,
+		.enable_gdrcopy = false,
 		.env = {},
 	},
 };
@@ -722,6 +742,42 @@ int PlatformAWS::configure_tuner()
 }
 
 
+#if HAVE_CUDA
+/*
+ * Lowest NCCL net API version for which GDRCopy is enabled by default. Net
+ * API version 13 is the newest version loaded by NCCL 2.33, so this keeps
+ * older NCCL versions on their existing default.
+ */
+static constexpr int GDRCOPY_DEFAULT_MIN_NET_API_VERSION = 13;
+
+/*
+ * Enable NCCL's GDRCopy support by default on platforms that opt in. With
+ * GDRCopy, the proxy thread updates the GPU's head/tail counters directly in
+ * GPU memory instead of in host memory polled by the GPU.
+ *
+ * NCCL_GDRCOPY_ENABLE is only inserted if not already set, so a user value
+ * (including 0) takes precedence.
+ */
+void PlatformAWS::configure_gdrcopy(const ec2_platform_data *platform_data)
+{
+	if (platform_data == NULL || !platform_data->enable_gdrcopy) {
+		return;
+	}
+
+	if (nccl_net_ofi_net_api_version < GDRCOPY_DEFAULT_MIN_NET_API_VERSION) {
+		NCCL_OFI_TRACE(NCCL_INIT | NCCL_NET,
+			       "Not enabling GDRCopy by default with net API version %d (need >= %d)",
+			       nccl_net_ofi_net_api_version, GDRCOPY_DEFAULT_MIN_NET_API_VERSION);
+		return;
+	}
+
+	NCCL_OFI_INFO(NCCL_INIT | NCCL_NET, "Enabling GDRCopy by default (net API version %d)",
+		      nccl_net_ofi_net_api_version);
+	env_manager::getInstance().insert_envvar("NCCL_GDRCOPY_ENABLE", "1", false);
+}
+#endif
+
+
 
 
 #endif /* HAVE_GPU */
@@ -765,6 +821,8 @@ int PlatformAWS::init(const char **provider_filter)
 	}
 
 #if HAVE_CUDA
+	configure_gdrcopy(platform_data);
+
 	/*
 	 * Request automatic accelerator-local NIC filtering for this platform.
 	 * Topology population combines this request with the GPU coherence query

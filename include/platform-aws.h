@@ -56,6 +56,11 @@ protected:
 		 * bytes. 0 keeps the plugin default. A user-set value takes
 		 * precedence. */
 		size_t default_min_stripe_size;
+		/* True to enable NCCL's GDRCopy (NCCL_GDRCOPY_ENABLE=1) by
+		 * default on this platform. Only applied when NCCL loads net
+		 * API version GDRCOPY_DEFAULT_MIN_NET_API_VERSION or later. A
+		 * user-set NCCL_GDRCOPY_ENABLE takes precedence. */
+		bool enable_gdrcopy;
 		std::map<std::string, std::string> env;
 	};
 
@@ -81,6 +86,7 @@ protected:
 	int configure_ep_max_msg_size(struct fid_ep *ep);
 	int configure_nvls_option();
 	int configure_tuner();
+	void configure_gdrcopy(const ec2_platform_data *platform_data);
 
 	// GUID and rail functions
 	const platform_aws_node_guid* get_node_guid_fields(struct fi_info *info);
