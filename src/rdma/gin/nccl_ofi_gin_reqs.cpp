@@ -19,7 +19,16 @@ int nccl_net_ofi_gin_op_req_t::op_req_ctx::handle_cq_entry(struct fi_cq_entry *c
 
 int nccl_net_ofi_gin_op_req_t::op_req_ctx::handle_error_entry(struct fid_cq *cq,
 							      struct fi_cq_err_entry *err_entry,
-							      uint16_t rail_id)
+							      uint16_t /*rail_id*/)
+{
+	nccl_net_ofi_gin_op_req_t *req = cpp_container_of(this, &nccl_net_ofi_gin_op_req_t::ctx);
+
+	/* The request may release itself here; do not use req afterwards. */
+	return req->handle_error_completion(cq, err_entry);
+}
+
+int nccl_net_ofi_gin_op_req_t::handle_error_completion(struct fid_cq *cq,
+						       struct fi_cq_err_entry *err_entry)
 {
 	int ret = 0;
 
@@ -34,11 +43,9 @@ int nccl_net_ofi_gin_op_req_t::op_req_ctx::handle_error_entry(struct fid_cq *cq,
 		return 0;
 	}
 
-	nccl_net_ofi_gin_op_req_t *req = cpp_container_of(this, &nccl_net_ofi_gin_op_req_t::ctx);
-
 	NCCL_OFI_WARN(
 		"Request %p completed with error. RC: %d. Flags: %ld. Error: %d (%s). Completed length: %ld",
-		req, err_entry->err, err_entry->flags, err_entry->prov_errno,
+		this, err_entry->err, err_entry->flags, err_entry->prov_errno,
 		fi_cq_strerror(cq, err_entry->prov_errno, err_entry->err_data, NULL, 0),
 		(long)err_entry->len);
 
@@ -51,10 +58,40 @@ int nccl_net_ofi_gin_op_req_t::op_req_ctx::handle_error_entry(struct fid_cq *cq,
 	 */
 	ret = -(err_entry->err);
 
-	/* The request may release itself here; do not use req afterwards. */
-	req->handle_error_completion();
-
 	return ret;
+}
+
+int nccl_net_ofi_gin_op_req_t::handle_post_error(int rc, bool *released)
+{
+	*released = false;
+	return rc;
+}
+
+int nccl_ofi_gin_retry_pending_reqs(std::deque<nccl_net_ofi_gin_op_req_t *> &pending_requests)
+{
+	for (auto it = pending_requests.begin(); it != pending_requests.end();) {
+		auto req = *it;
+		int ret = req->post();
+		if (ret == 0) {
+			it = pending_requests.erase(it);
+		} else if (ret == -FI_EAGAIN) {
+			return 0;
+		} else {
+			/* No completion follows a rejected post, so a request that
+			   released itself leaves the queue here. */
+			bool released = false;
+			ret = req->handle_post_error(ret, &released);
+			if (!released) {
+				return ret;
+			}
+			it = pending_requests.erase(it);
+			if (ret != 0) {
+				return ret;
+			}
+		}
+	}
+
+	return 0;
 }
 
 /* Receive requests */
@@ -98,9 +135,14 @@ int nccl_net_ofi_gin_recv_req_t::handle_cq_entry(struct fi_cq_entry *cq_entry_ba
 	if (cq_entry->flags & FI_REMOTE_WRITE) {
 		/* RDMA write-immediate completion */
 		uint16_t comm_id = GIN_IMM_GET_COMM_ID(cq_entry->data);
-		auto &gin_comm = resources.get_comm(comm_id);
+		auto *gin_comm = resources.get_comm(comm_id);
+		if (OFI_UNLIKELY(gin_comm == nullptr)) {
+			/* The comm is closed. Drop the message and repost the buffer. */
+			NCCL_OFI_TRACE(NCCL_NET, "Dropped message for closed comm id %u", comm_id);
+			return post_or_add_pending();
+		}
 
-		ret = gin_comm.handle_signal_write_completion(cq_entry, src_addr, rail_id_arg);
+		ret = gin_comm->handle_signal_write_completion(cq_entry, src_addr, rail_id_arg);
 		if (ret != 0) {
 			NCCL_OFI_WARN("gin_handle_signal_write_completion failure");
 			return ret;
@@ -110,9 +152,16 @@ int nccl_net_ofi_gin_recv_req_t::handle_cq_entry(struct fi_cq_entry *cq_entry_ba
 		auto *ack_msg = static_cast<gin_ack_msg_t *>(rx_buff_elem->ptr);
 		auto msg_type = static_cast<gin_msg_type_t>(ack_msg->msg_type);
 		if (msg_type == GIN_MSG_TYPE_ACK) {
-			auto &gin_comm = resources.get_comm(ack_msg->ack_comm_id);
+			auto *gin_comm = resources.get_comm(ack_msg->ack_comm_id);
+			if (OFI_UNLIKELY(gin_comm == nullptr)) {
+				/* The comm is closed. Drop the message and repost the buffer. */
+				NCCL_OFI_TRACE(NCCL_NET,
+					       "Dropped message for closed comm id %u",
+					       static_cast<unsigned int>(ack_msg->ack_comm_id));
+				return post_or_add_pending();
+			}
 
-			ret = gin_comm.handle_ack_completion(ack_msg, src_addr, rail_id_arg);
+			ret = gin_comm->handle_ack_completion(ack_msg, src_addr, rail_id_arg);
 			if (OFI_UNLIKELY(ret != 0)) {
 				NCCL_OFI_WARN("handle_ack_completion failure");
 				return ret;
@@ -121,10 +170,18 @@ int nccl_net_ofi_gin_recv_req_t::handle_cq_entry(struct fi_cq_entry *cq_entry_ba
 			auto *msg = static_cast<nccl_net_ofi_gin_signal_metadata_msg_t *>(
 				rx_buff_elem->ptr);
 
-			auto &gin_comm = resources.get_comm(msg->header.remote_comm_id);
+			auto *gin_comm = resources.get_comm(msg->header.remote_comm_id);
+			if (OFI_UNLIKELY(gin_comm == nullptr)) {
+				/* The comm is closed. Drop the message and repost the buffer. */
+				NCCL_OFI_TRACE(
+					NCCL_NET,
+					"Dropped message for closed comm id %u",
+					static_cast<unsigned int>(msg->header.remote_comm_id));
+				return post_or_add_pending();
+			}
 
-			ret = gin_comm.handle_signal_metadata_completion(msg, src_addr,
-									 rail_id_arg);
+			ret = gin_comm->handle_signal_metadata_completion(
+				msg, src_addr, rail_id_arg);
 			if (ret != 0) {
 				NCCL_OFI_WARN(
 					"gin_handle_signal_metadata_completion failure");
@@ -175,12 +232,26 @@ int nccl_net_ofi_gin_sendack_req_t::handle_cq_entry(struct fi_cq_entry * /*cq_en
 	return 0;
 }
 
-void nccl_net_ofi_gin_sendack_req_t::handle_error_completion()
+int nccl_net_ofi_gin_sendack_req_t::handle_error_completion(struct fid_cq *cq,
+							    struct fi_cq_err_entry *err_entry)
 {
+	int ret = 0;
+
+	/* The peer closed its endpoint. An ACK only opens the send window of
+	   the peer, so there is nothing left to do for it. */
+	if (err_entry->err != FI_ENOTCONN) {
+		ret = nccl_net_ofi_gin_op_req_t::handle_error_completion(cq, err_entry);
+	} else {
+		NCCL_OFI_TRACE(
+			NCCL_NET, "ACK send request %p failed, peer endpoint is closed", this);
+	}
+
 	/* A failed ACK send is as finished as a successful one. Release it
 	   the same way, or closeColl would wait forever for a completion
 	   that has already been consumed. */
 	release();
+
+	return ret;
 }
 
 void nccl_net_ofi_gin_sendack_req_t::release()
@@ -188,6 +259,24 @@ void nccl_net_ofi_gin_sendack_req_t::release()
 	gin_comm.decrement_outstanding_ack_counter();
 
 	gin_comm.get_resources().return_req_to_pool(this);
+}
+
+int nccl_net_ofi_gin_sendack_req_t::handle_post_error(int rc, bool *released)
+{
+	/* Same rule as for an error entry: an ACK to a closed endpoint needs
+	   no other action. */
+	if (rc == -FI_ENOTCONN) {
+		NCCL_OFI_TRACE(
+			NCCL_NET, "ACK send request %p failed, peer endpoint is closed", this);
+		rc = 0;
+	} else {
+		NCCL_OFI_WARN("Failed to post ACK send. RC: %d", rc);
+	}
+
+	gin_comm.get_resources().return_req_to_pool(this);
+	*released = true;
+
+	return rc;
 }
 
 int nccl_net_ofi_gin_sendack_req_t::post()
@@ -199,9 +288,7 @@ int nccl_net_ofi_gin_sendack_req_t::post()
 			     fi_mr_desc(ack_handle->get_mr(rail_id)), remote_addr,
 			     &ctx.ofi_ctx);
 
-	if (rc != 0 && rc != -FI_EAGAIN) {
-		NCCL_OFI_WARN("Failed to post ACK send. RC: %zd", rc);
-	} else if (rc == 0) {
+	if (rc == 0) {
 		gin_comm.increment_outstanding_ack_counter();
 	}
 
@@ -278,10 +365,6 @@ int nccl_net_ofi_gin_write_req_t::post()
 	/* Drop FI_MORE for retry — must not remain pending in the queue */
 	flags &= ~FI_MORE;
 
-	if (OFI_UNLIKELY(rc != 0 && rc != -FI_EAGAIN)) {
-		NCCL_OFI_WARN("Failed call to fi_writemsg; RC: %zd", rc);
-	}
-
 	return rc;
 }
 
@@ -294,10 +377,53 @@ int nccl_net_ofi_gin_write_req_t::handle_cq_entry(struct fi_cq_entry * /*cq_entr
 		*pending_flag = false;
 	}
 
-	auto *gin_comm = static_cast<nccl_ofi_rdma_gin_put_comm *>(comm);
-	gin_comm->get_resources().return_req_to_pool(this);
+	release();
 
 	return 0;
+}
+
+int nccl_net_ofi_gin_write_req_t::handle_error_completion(struct fid_cq *cq,
+							  struct fi_cq_err_entry *err_entry)
+{
+	int ret = 0;
+	auto *gin_comm = static_cast<nccl_ofi_rdma_gin_put_comm *>(comm);
+
+	/* The peer closed its endpoint and this comm closes. Nothing waits
+	   for this send. */
+	if (err_entry->err == FI_ENOTCONN && gin_comm->is_closing()) {
+		gin_comm->log_send_to_closed_peer(this);
+	} else {
+		ret = nccl_net_ofi_gin_op_req_t::handle_error_completion(cq, err_entry);
+	}
+
+	/* No other completion follows an error entry. Release the request here. */
+	release();
+
+	return ret;
+}
+
+int nccl_net_ofi_gin_write_req_t::handle_post_error(int rc, bool *released)
+{
+	auto *gin_comm = static_cast<nccl_ofi_rdma_gin_put_comm *>(comm);
+
+	/* Same rule as for an error entry. */
+	if (rc == -FI_ENOTCONN && gin_comm->is_closing()) {
+		gin_comm->log_send_to_closed_peer(this);
+		rc = 0;
+	} else {
+		NCCL_OFI_WARN("Failed call to fi_writemsg; RC: %d", rc);
+	}
+
+	release();
+	*released = true;
+
+	return rc;
+}
+
+void nccl_net_ofi_gin_write_req_t::release()
+{
+	auto *gin_comm = static_cast<nccl_ofi_rdma_gin_put_comm *>(comm);
+	gin_comm->get_resources().return_req_to_pool(this);
 }
 
 nccl_net_ofi_gin_write_req_t::~nccl_net_ofi_gin_write_req_t()
@@ -325,10 +451,6 @@ int nccl_net_ofi_gin_metadata_send_req_t::post()
 	/* Drop FI_MORE for retry — must not remain pending in the queue */
 	flags &= ~FI_MORE;
 
-	if (rc != 0 && rc != -FI_EAGAIN) {
-		NCCL_OFI_WARN("fi_sendmsg failed with RC %zd", rc);
-	}
-
 	return rc;
 }
 
@@ -342,10 +464,53 @@ int nccl_net_ofi_gin_metadata_send_req_t::handle_cq_entry(struct fi_cq_entry * /
 		*pending_flag = false;
 	}
 
-	auto *gin_comm = static_cast<nccl_ofi_rdma_gin_put_comm *>(comm);
-	gin_comm->get_resources().return_req_to_pool(this);
+	release();
 
 	return 0;
+}
+
+int nccl_net_ofi_gin_metadata_send_req_t::handle_error_completion(struct fid_cq *cq,
+								  struct fi_cq_err_entry *err_entry)
+{
+	int ret = 0;
+	auto *gin_comm = static_cast<nccl_ofi_rdma_gin_put_comm *>(comm);
+
+	/* The peer closed its endpoint and this comm closes. Nothing waits
+	   for this send. */
+	if (err_entry->err == FI_ENOTCONN && gin_comm->is_closing()) {
+		gin_comm->log_send_to_closed_peer(this);
+	} else {
+		ret = nccl_net_ofi_gin_op_req_t::handle_error_completion(cq, err_entry);
+	}
+
+	/* No other completion follows an error entry. Release the request here. */
+	release();
+
+	return ret;
+}
+
+int nccl_net_ofi_gin_metadata_send_req_t::handle_post_error(int rc, bool *released)
+{
+	auto *gin_comm = static_cast<nccl_ofi_rdma_gin_put_comm *>(comm);
+
+	/* Same rule as for an error entry. */
+	if (rc == -FI_ENOTCONN && gin_comm->is_closing()) {
+		gin_comm->log_send_to_closed_peer(this);
+		rc = 0;
+	} else {
+		NCCL_OFI_WARN("fi_sendmsg failed with RC %d", rc);
+	}
+
+	release();
+	*released = true;
+
+	return rc;
+}
+
+void nccl_net_ofi_gin_metadata_send_req_t::release()
+{
+	auto *gin_comm = static_cast<nccl_ofi_rdma_gin_put_comm *>(comm);
+	gin_comm->get_resources().return_req_to_pool(this);
 }
 
 nccl_net_ofi_gin_metadata_send_req_t::~nccl_net_ofi_gin_metadata_send_req_t()

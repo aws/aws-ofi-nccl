@@ -681,6 +681,9 @@ private:
 	   Incremented where the request is created, decremented in its
 	   destructor. Guarded by ep_lock. */
 	uint32_t outstanding_send_reqs = 0;
+	/* Set when the first send request of this comm failed during closeColl
+	   because the peer endpoint is closed. Guarded by ep_lock. */
+	bool warned_send_to_closed_peer = false;
 	/* For each rail, direct-indexed table of fi_addr => peer comm rank.
 	 * Requires FI_AV_TABLE so that fi_addr_t values are dense 0-based
 	 * indices. Unused slots are set to UINT32_MAX as a sentinel. */
@@ -854,6 +857,26 @@ public:
 	void begin_closing()
 	{
 		closing.store(true, std::memory_order_release);
+	}
+
+	bool is_closing() const
+	{
+		return closing.load(std::memory_order_acquire);
+	}
+
+	/* Report a send request that failed because the peer closed its endpoint
+	   while this comm closes. Only the first one of the comm is a warning. */
+	void log_send_to_closed_peer(const void *req)
+	{
+		if (!warned_send_to_closed_peer) {
+			warned_send_to_closed_peer = true;
+			NCCL_OFI_WARN("Send request %p failed while the communicator closes: "
+				      "peer endpoint is closed",
+				      req);
+		} else {
+			NCCL_OFI_TRACE(
+				NCCL_NET, "Send request %p failed, peer endpoint is closed", req);
+		}
 	}
 
 	/* Reap completed signal-delivery work from the gdrcopy worker. Called

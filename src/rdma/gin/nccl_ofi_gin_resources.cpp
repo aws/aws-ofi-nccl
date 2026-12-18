@@ -626,17 +626,5 @@ int nccl_ofi_gin_resources::progress()
 
 int nccl_ofi_gin_resources::retry_pending_reqs()
 {
-	for (auto it = pending_requests.begin(); it != pending_requests.end();) {
-		auto req = *it;
-		int ret = req->post();
-		if (ret == 0) {
-			it = pending_requests.erase(it);
-		} else if (ret == -FI_EAGAIN) {
-			return 0;
-		} else {
-			return ret;
-		}
-	}
-
-	return 0;
+	return nccl_ofi_gin_retry_pending_reqs(pending_requests);
 }

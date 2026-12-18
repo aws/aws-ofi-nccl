@@ -395,7 +395,9 @@ int nccl_ofi_rdma_gin_put_comm::send_ack(nccl_ofi_rdma_gin_put_comm &gin_comm, u
 		gin_comm.get_resources().add_pending_req(req);
 		ret = 0;
 	} else if (ret != 0) {
-		gin_comm.get_resources().return_req_to_pool(req);
+		bool released = false;
+		ret = req->handle_post_error(ret, &released);
+		assert(released);
 	}
 
 	return ret;
@@ -914,7 +916,11 @@ int nccl_ofi_rdma_gin_put_comm::iputSignal(uint64_t srcOff, nccl_ofi_gin_symm_mr
 				   the pool, so clear_write_reqs_pending_back_pointers() below
 				   does not write through a pooled pointer. */
 				write_reqs[rail_it] = nullptr;
-				get_resources().return_req_to_pool(write_req);
+				/* The request logs the error and releases itself.
+				   iputSignal() still returns the error. */
+				bool released = false;
+				(void)write_req->handle_post_error(ret, &released);
+				assert(released);
 				scheduler->release_schedule(schedule);
 				clear_write_reqs_pending_back_pointers(write_reqs);
 				get_resources().return_req_to_pool(req);
@@ -982,7 +988,11 @@ int nccl_ofi_rdma_gin_put_comm::iputSignal(uint64_t srcOff, nccl_ofi_gin_symm_mr
 				ret = 0;
 			} else {
 				NCCL_OFI_WARN("Metadata send failed for seq_num %hu", msg_seq_num);
-				get_resources().return_req_to_pool(send_req);
+				/* The request logs the error and releases itself.
+				   iputSignal() still returns the error. */
+				bool released = false;
+				(void)send_req->handle_post_error(ret, &released);
+				assert(released);
 				get_resources().return_req_to_pool(req);
 				clear_write_reqs_pending_back_pointers(write_reqs);
 				return ret;
