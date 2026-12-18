@@ -354,7 +354,8 @@ int nccl_net_ofi_gin_write_req_t::post()
 	msg.context = &ctx.ofi_ctx;
 	msg.data = imm_data;
 
-	ssize_t rc = fi_writemsg(ep, &msg, flags);
+	/* op_flags do not apply to calls that take flags, so add the level here */
+	ssize_t rc = fi_writemsg(ep, &msg, flags | FI_TRANSMIT_COMPLETE);
 
 	/* Drop FI_MORE for retry — must not remain pending in the queue */
 	flags &= ~FI_MORE;
@@ -440,7 +441,8 @@ int nccl_net_ofi_gin_metadata_send_req_t::post()
 	msg.addr = remote_addr;
 	msg.context = &ctx.ofi_ctx;
 
-	ssize_t rc = fi_sendmsg(ep, &msg, flags);
+	/* op_flags do not apply to calls that take flags, so add the level here */
+	ssize_t rc = fi_sendmsg(ep, &msg, flags | FI_TRANSMIT_COMPLETE);
 
 	/* Drop FI_MORE for retry — must not remain pending in the queue */
 	flags &= ~FI_MORE;
