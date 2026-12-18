@@ -11,6 +11,7 @@
 #include "nccl_ofi_api.h"
 #include "nccl_ofi_param.h"
 #include "stats/histogram.h"
+#include "tracing_impl/nccl_ofi_profiling.h"
 
 
 static_assert(sizeof(nccl_net_ofi_conn_handle_t) <= NCCL_NET_HANDLE_MAXSIZE,
@@ -86,6 +87,10 @@ ncclResult_t nccl_net_ofi_init(ncclDebugLogger_t logFunction)
 		ret = -EINVAL;
 	}
 
+	if (ret == 0) {
+		nccl_ofi_prof_initialize();
+	}
+
 	return nccl_net_ofi_retval_translate_impl(ret);
 }
 
@@ -97,6 +102,7 @@ ncclResult_t nccl_net_ofi_fini()
 		NCCL_OFI_WARN("Finalizing already finalized plugin");
 		ret = check_return(ncclSystemError);
 	} else {
+		nccl_ofi_prof_terminate();
 		print_all_histograms();
 		delete plugin;
 		plugin = NULL;
@@ -312,6 +318,9 @@ ncclResult_t nccl_net_ofi_accept(void *lComm, void **rComm)
 	int ret = 0;
 	try {
 		ret = listen_comm->accept(recv_comm);
+		if (ret == 0 && *recv_comm != nullptr) {
+			(*recv_comm)->nccl_comm_id = listen_comm->nccl_comm_id;
+		}
 	}
 	catch (const std::exception &e) {
 		NCCL_OFI_WARN("Caught exception in plugin accept: %s", e.what());
