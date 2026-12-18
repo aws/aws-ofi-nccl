@@ -121,8 +121,6 @@ public:
 
 	virtual int iflush(nccl_ofi_gin_symm_mr_handle_t *mhandle,
 			   uint32_t rank, nccl_ofi_gin_req_t **request) = 0;
-
-	virtual int await_pending_requests() = 0;
 };
 
 #endif /* NCCL_OFI_GIN_BASE_H_ */

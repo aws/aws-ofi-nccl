@@ -307,10 +307,7 @@ ncclResult_t nccl_ofi_gin_closeColl(void *collComm)
 {
 	auto *gin_comm = static_cast<nccl_ofi_rdma_gin_put_comm *>(collComm);
 
-	int ret = gin_comm->await_pending_requests();
-	if (OFI_UNLIKELY(ret != 0)) {
-		return nccl_net_ofi_retval_translate(ret);
-	}
+	int ret = 0;
 
 	/* Phase 1 — quiesce the shared gdrcopy worker for this comm. The worker
 	   outlives every comm and is never joined here, so before we can free
@@ -338,16 +335,18 @@ ncclResult_t nccl_ofi_gin_closeColl(void *collComm)
 		std::this_thread::yield();
 	}
 
-	/* Phase 2 — drain outbound ACK sends (their CQ handler references this
+	/* Phase 2 — drain the send requests of this comm (each one references this
 	   comm), then atomically remove + delete. progress() here is now safe:
 	   `closing` routes any late inbound signal through the synchronous
 	   teardown apply (enqueue_gdrcopy_work), which never hands work to the
 	   worker, so outstanding_gdrcopy stays zero and the worker can never
-	   reference this comm again. */
+	   reference this comm again. Call progress() on every pass while a send
+	   request exists: it reads the CQ and posts receive buffers again, so a
+	   peer that closes at the same time can complete its sends to this rank. */
 	while (true) {
 		{
 			std::lock_guard<std::mutex> lock(gin_comm->get_ep_lock());
-			if (gin_comm->has_outstanding_ack_sends()) {
+			if (gin_comm->has_outstanding_send_reqs()) {
 				ret = gin_comm->get_resources().progress();
 				if (OFI_UNLIKELY(ret != 0)) {
 					return nccl_net_ofi_retval_translate(ret);

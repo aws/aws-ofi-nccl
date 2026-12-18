@@ -386,6 +386,7 @@ int nccl_ofi_rdma_gin_put_comm::send_ack(nccl_ofi_rdma_gin_put_comm &gin_comm, u
 		ack_fl->entry_free(ack_elem);
 		throw;
 	}
+	gin_comm.increment_outstanding_send_reqs();
 
 	NCCL_OFI_TRACE_GIN_ACK_SEND(dev, rail_id, &gin_comm, peer_rank, rx_consumed);
 
@@ -394,7 +395,9 @@ int nccl_ofi_rdma_gin_put_comm::send_ack(nccl_ofi_rdma_gin_put_comm &gin_comm, u
 		gin_comm.get_resources().add_pending_req(req);
 		ret = 0;
 	} else if (ret != 0) {
-		gin_comm.get_resources().return_req_to_pool(req);
+		bool released = false;
+		ret = req->handle_post_error(ret, &released);
+		assert(released);
 	}
 
 	return ret;
@@ -532,6 +535,7 @@ int nccl_ofi_rdma_gin_put_comm::regMrSymDmaBufCommon(nccl_ofi_mr_ckey_ref ckey, 
 		if (ret != 0) {
 			return ret;
 		}
+		deregistered_signal_bases.erase(data_ptr);
 		mr_handle_map.insert(std::make_pair(data_ptr,
 						   nccl_ofi_rdma_gin_mr_map_entry{mr_handle, 1}));
 	}
@@ -596,6 +600,7 @@ int nccl_ofi_rdma_gin_put_comm::deregMrSymLocked(nccl_ofi_rdma_gin_symm_mr_handl
 		mr_handle->signal_segs.clear();
 	}
 
+	deregistered_signal_bases.insert(it->first);
 	mr_handle_map.erase(it);
 
 	delete mr_handle->local_handle;
@@ -603,51 +608,6 @@ int nccl_ofi_rdma_gin_put_comm::deregMrSymLocked(nccl_ofi_rdma_gin_symm_mr_handl
 
 	delete mr_handle;
 	return 0;
-}
-
-int nccl_ofi_rdma_gin_put_comm::await_pending_requests()
-{
-	int ret = 0;
-	auto &ep_lock = get_resources().get_ep().ep_lock;
-
-	NCCL_OFI_TRACE(NCCL_NET, "GIN communicator: awaiting pending acks");
-
-	/* Wait until all ACKs we requested have been received. Only ops
-	   that set is_ack_requested on the wire will generate a standalone
-	   ACK from the receiver. We track the sequence number of the last
-	   request and compare against the last received ACK's rx_consumed.
-	   If we never requested any ACKs, this loop is a no-op.
-
-	   This intentionally replaces the former outstanding_ack_counter
-	   progress loop: per-peer has_pending_ack_request gives precise
-	   drain semantics without requiring a global counter, avoiding the
-	   deadlock where sequential comm teardown within a single process
-	   would stall waiting for a peer whose progress cannot run. */
-	while (true) {
-		bool any_pending = false;
-		{
-			std::lock_guard<std::mutex> lock(ep_lock);
-			for (auto &rank_comm : rank_comms) {
-				if (rank_comm.has_pending_ack_request) {
-					any_pending = true;
-					break;
-				}
-			}
-			if (any_pending) {
-				ret = get_resources().progress();
-				if (OFI_UNLIKELY(ret != 0)) {
-					return ret;
-				}
-			}
-		}
-		if (!any_pending) {
-			break;
-		}
-		/* Let peer's progress thread run (single-process case shares EP). */
-		std::this_thread::yield();
-	}
-
-	return ret;
 }
 
 int nccl_ofi_rdma_gin_put_comm::await_tx_window(nccl_ofi_gin_peer_rank_info &rank_comm)
@@ -755,11 +715,6 @@ int nccl_ofi_rdma_gin_put_comm::iputSignal(uint64_t srcOff, nccl_ofi_gin_symm_mr
 	}
 
 	std::lock_guard<std::mutex> scoped_ep_lock(get_ep_lock());
-
-	if (is_ack_requested) {
-		rank_comm.last_ack_requested_seq = rank_comm.tx_head;
-		rank_comm.has_pending_ack_request = true;
-	}
 
 	/* Two flags drive doorbell coalescing; both set in the size branch below.
 
@@ -888,6 +843,7 @@ int nccl_ofi_rdma_gin_put_comm::iputSignal(uint64_t srcOff, nccl_ofi_gin_symm_mr
 				desc, data, rank_comm.address[rail],
 				dest + xfer_info->offset, dest_remote_mr.mr_key[rail],
 				this, wr_flags);
+			increment_outstanding_send_reqs();
 
 			write_req->pending_flag = &(req->reqs_pending[rail_it]);
 #if HAVE_NVTX_TRACING || HAVE_LIBLTTNG_UST
@@ -910,7 +866,11 @@ int nccl_ofi_rdma_gin_put_comm::iputSignal(uint64_t srcOff, nccl_ofi_gin_symm_mr
 				   the pool, so clear_write_reqs_pending_back_pointers() below
 				   does not write through a pooled pointer. */
 				write_reqs[rail_it] = nullptr;
-				get_resources().return_req_to_pool(write_req);
+				/* The request logs the error and releases itself.
+				   iputSignal() still returns the error. */
+				bool released = false;
+				(void)write_req->handle_post_error(ret, &released);
+				assert(released);
 				scheduler->release_schedule(schedule);
 				clear_write_reqs_pending_back_pointers(write_reqs);
 				get_resources().return_req_to_pool(req);
@@ -967,6 +927,7 @@ int nccl_ofi_rdma_gin_put_comm::iputSignal(uint64_t srcOff, nccl_ofi_gin_symm_mr
 			gin_ep.get_rail(rail_id).ofi_ep.get(), rail_id, metadata_elem,
 			rank_comm.address[rail_id], metadata_fl.get(), this,
 			defer_doorbell ? (uint64_t)FI_MORE : 0);
+		increment_outstanding_send_reqs();
 
 		NCCL_OFI_TRACE_GIN_METADATA_SEND_BEGIN(dev, rail_id, sizeof(nccl_net_ofi_gin_signal_metadata_msg_t), this, dst_rank, msg_seq_num,
 						       send_req);
@@ -977,7 +938,11 @@ int nccl_ofi_rdma_gin_put_comm::iputSignal(uint64_t srcOff, nccl_ofi_gin_symm_mr
 				ret = 0;
 			} else {
 				NCCL_OFI_WARN("Metadata send failed for seq_num %hu", msg_seq_num);
-				get_resources().return_req_to_pool(send_req);
+				/* The request logs the error and releases itself.
+				   iputSignal() still returns the error. */
+				bool released = false;
+				(void)send_req->handle_post_error(ret, &released);
+				assert(released);
 				get_resources().return_req_to_pool(req);
 				clear_write_reqs_pending_back_pointers(write_reqs);
 				return ret;
@@ -1585,8 +1550,8 @@ void nccl_ofi_gin_gdrcopy_worker::apply_and_complete(gin_signal_work_entry *batc
 }
 
 /* Route one completed signal to its comm's done queue. The worker must never
- * block here: a comm whose proxy has momentarily stopped draining (e.g. it is
- * in await_pending_requests at closeColl) would otherwise head-of-line block
+ * block here: a comm whose proxy has momentarily stopped draining (e.g. NCCL
+ * stopped polling it before closeColl) would otherwise head-of-line block
  * delivery for every other comm and deadlock the process. So on a full done
  * queue we stash the entry and move on; flush_done_entries retries it later.
  *
@@ -1787,6 +1752,21 @@ int nccl_ofi_rdma_gin_put_comm::retire_completed_peer_iput_ops(uint32_t peer_ran
 			continue;
 		}
 
+		/* The window of this signal is deregistered, so no reader is left.
+		   Consume the op so that its ACK request is still answered. */
+		if (OFI_UNLIKELY(!deregistered_signal_bases.empty() &&
+				 deregistered_signal_bases.count(reinterpret_cast<void *>(
+					 req->metadata.signal_base_address)) != 0)) {
+			ack_requested = ack_requested || req->is_ack_requested;
+			rank_comm.rx_consumed = gin_cursor_inc(rank_comm.rx_consumed);
+			rank_comm.next_delivered_signal_seq_num =
+				(rank_comm.next_delivered_signal_seq_num + 1) & GIN_IMM_SEQ_MASK;
+			size_t n_removed = this->outstanding_iput_signal_recv_reqs.erase(map_key);
+			assert_always(n_removed == 1);
+			this->get_resources().return_req_to_pool(req);
+			continue;
+		}
+
 		/* Strong ordering: build the work item for this slot once, then
 		   greedily extend the run over consecutive same-slot ready
 		   signals. For each member of the run we sum its value into the
@@ -1956,14 +1936,6 @@ int nccl_ofi_rdma_gin_put_comm::handle_ack_completion(const gin_ack_msg_t *ack_m
 	   arriving after newer ones are no-ops because they don't move
 	   tx_tail forward. */
 	apply_rx_consumed(peer_rank, rx_consumed);
-	auto &rank_comm = rank_comms[peer_rank];
-	if (rank_comm.has_pending_ack_request) {
-		uint32_t delta = gin_cursor_delta(rx_consumed,
-						  rank_comm.last_ack_requested_seq);
-		if (delta <= GIN_RX_CONSUMED_HALF) {
-			rank_comm.has_pending_ack_request = false;
-		}
-	}
 
 	NCCL_OFI_TRACE_GIN_HANDLE_ACK_COMPLETION_FUNC_END(dev, this, rail_id, peer_rank,
 						  rx_consumed, 0);
