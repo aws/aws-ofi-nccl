@@ -88,6 +88,8 @@ def generate_topology_csv(input_file, output_file):
                 for instance in reservation['Instances']:
                     instanceid = instance['InstanceId']
                     for network_interface in instance['NetworkInterfaces']:
+                        if 'PrivateIpAddress' not in network_interface:
+                            continue
                         private_ip = network_interface['PrivateIpAddress']
                         if private_ip in ip_to_hostname:
                             instanceid_to_hostname[instanceid] = ip_to_hostname[private_ip]
