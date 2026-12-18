@@ -256,8 +256,6 @@ int nccl_net_ofi_gin_sendack_req_t::handle_error_completion(struct fid_cq *cq,
 
 void nccl_net_ofi_gin_sendack_req_t::release()
 {
-	gin_comm.decrement_outstanding_ack_counter();
-
 	gin_comm.get_resources().return_req_to_pool(this);
 }
 
@@ -273,7 +271,7 @@ int nccl_net_ofi_gin_sendack_req_t::handle_post_error(int rc, bool *released)
 		NCCL_OFI_WARN("Failed to post ACK send. RC: %d", rc);
 	}
 
-	gin_comm.get_resources().return_req_to_pool(this);
+	release();
 	*released = true;
 
 	return rc;
@@ -287,10 +285,6 @@ int nccl_net_ofi_gin_sendack_req_t::post()
 	ssize_t rc = fi_send(ep, ack_elem->ptr, sizeof(gin_ack_msg_t),
 			     fi_mr_desc(ack_handle->get_mr(rail_id)), remote_addr,
 			     &ctx.ofi_ctx);
-
-	if (rc == 0) {
-		gin_comm.increment_outstanding_ack_counter();
-	}
 
 	return rc;
 }

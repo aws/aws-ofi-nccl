@@ -216,8 +216,8 @@ private:
  * Note: This request must be allocated from gin_comm->resources request pool.
  * It remains allocated until the callback (handle_cq_entry, or
  * handle_error_completion if the send failed) is invoked, at which point it
- * 1) updates gin_comm->outstanding_ack_counter
- * 2) deletes itself (returns to request pool)
+ * deletes itself (returns to request pool). While it exists, it is counted in
+ * gin_comm->outstanding_send_reqs.
  */
 class nccl_net_ofi_gin_sendack_req_t : public nccl_net_ofi_gin_op_req_t {
 public:
@@ -245,9 +245,8 @@ public:
 
 private:
 	/**
-	 * Release a finished ACK send, whether it succeeded or failed: take it
-	 * off gin_comm's outstanding_ack_counter and return the request to the
-	 * pool. The request must not be used afterwards.
+	 * Release a finished ACK send, whether it succeeded or failed: return
+	 * the request to the pool. The request must not be used afterwards.
 	 */
 	void release();
 

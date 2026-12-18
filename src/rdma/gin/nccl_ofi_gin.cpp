@@ -610,51 +610,6 @@ int nccl_ofi_rdma_gin_put_comm::deregMrSymLocked(nccl_ofi_rdma_gin_symm_mr_handl
 	return 0;
 }
 
-int nccl_ofi_rdma_gin_put_comm::await_pending_requests()
-{
-	int ret = 0;
-	auto &ep_lock = get_resources().get_ep().ep_lock;
-
-	NCCL_OFI_TRACE(NCCL_NET, "GIN communicator: awaiting pending acks");
-
-	/* Wait until all ACKs we requested have been received. Only ops
-	   that set is_ack_requested on the wire will generate a standalone
-	   ACK from the receiver. We track the sequence number of the last
-	   request and compare against the last received ACK's rx_consumed.
-	   If we never requested any ACKs, this loop is a no-op.
-
-	   This intentionally replaces the former outstanding_ack_counter
-	   progress loop: per-peer has_pending_ack_request gives precise
-	   drain semantics without requiring a global counter, avoiding the
-	   deadlock where sequential comm teardown within a single process
-	   would stall waiting for a peer whose progress cannot run. */
-	while (true) {
-		bool any_pending = false;
-		{
-			std::lock_guard<std::mutex> lock(ep_lock);
-			for (auto &rank_comm : rank_comms) {
-				if (rank_comm.has_pending_ack_request) {
-					any_pending = true;
-					break;
-				}
-			}
-			if (any_pending) {
-				ret = get_resources().progress();
-				if (OFI_UNLIKELY(ret != 0)) {
-					return ret;
-				}
-			}
-		}
-		if (!any_pending) {
-			break;
-		}
-		/* Let peer's progress thread run (single-process case shares EP). */
-		std::this_thread::yield();
-	}
-
-	return ret;
-}
-
 int nccl_ofi_rdma_gin_put_comm::await_tx_window(nccl_ofi_gin_peer_rank_info &rank_comm)
 {
 	uint32_t outstanding = gin_cursor_delta(rank_comm.tx_head, rank_comm.tx_tail);
@@ -760,11 +715,6 @@ int nccl_ofi_rdma_gin_put_comm::iputSignal(uint64_t srcOff, nccl_ofi_gin_symm_mr
 	}
 
 	std::lock_guard<std::mutex> scoped_ep_lock(get_ep_lock());
-
-	if (is_ack_requested) {
-		rank_comm.last_ack_requested_seq = rank_comm.tx_head;
-		rank_comm.has_pending_ack_request = true;
-	}
 
 	/* Two flags drive doorbell coalescing; both set in the size branch below.
 
@@ -1600,8 +1550,8 @@ void nccl_ofi_gin_gdrcopy_worker::apply_and_complete(gin_signal_work_entry *batc
 }
 
 /* Route one completed signal to its comm's done queue. The worker must never
- * block here: a comm whose proxy has momentarily stopped draining (e.g. it is
- * in await_pending_requests at closeColl) would otherwise head-of-line block
+ * block here: a comm whose proxy has momentarily stopped draining (e.g. NCCL
+ * stopped polling it before closeColl) would otherwise head-of-line block
  * delivery for every other comm and deadlock the process. So on a full done
  * queue we stash the entry and move on; flush_done_entries retries it later.
  *
@@ -1986,14 +1936,6 @@ int nccl_ofi_rdma_gin_put_comm::handle_ack_completion(const gin_ack_msg_t *ack_m
 	   arriving after newer ones are no-ops because they don't move
 	   tx_tail forward. */
 	apply_rx_consumed(peer_rank, rx_consumed);
-	auto &rank_comm = rank_comms[peer_rank];
-	if (rank_comm.has_pending_ack_request) {
-		uint32_t delta = gin_cursor_delta(rx_consumed,
-						  rank_comm.last_ack_requested_seq);
-		if (delta <= GIN_RX_CONSUMED_HALF) {
-			rank_comm.has_pending_ack_request = false;
-		}
-	}
 
 	NCCL_OFI_TRACE_GIN_HANDLE_ACK_COMPLETION_FUNC_END(dev, this, rail_id, peer_rank,
 						  rx_consumed, 0);

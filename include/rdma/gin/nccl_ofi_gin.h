@@ -126,13 +126,6 @@ struct nccl_ofi_gin_peer_rank_info {
 	   flood the receiver with standalone ACK packets. */
 	uint32_t consecutive_puts_without_ack = 0;
 
-	/* Sequence-number tracking for close-time drain.
-	   last_ack_requested_seq records tx_head at the time the most
-	   recent is_ack_requested was set on the wire.
-	   closeColl waits until a standalone ACK covers this sequence. */
-	uint32_t last_ack_requested_seq = 0;
-	bool has_pending_ack_request = false;
-
 	/**
 	 * Next-to-be-delivered sequence number, stored at target, from
 	 * (initiator) peer rank. Mirrors the low GIN_IMM_SEQ_BITS of
@@ -499,19 +492,6 @@ public:
 	int deregMrSymLocked(nccl_ofi_rdma_gin_symm_mr_handle *mr_handle)
 		REQUIRES(get_ep_lock());
 
-	void increment_outstanding_ack_counter()
-	{
-		outstanding_ack_counter++;
-	}
-	void decrement_outstanding_ack_counter()
-	{
-		outstanding_ack_counter--;
-	}
-	bool has_outstanding_ack_sends() const
-	{
-		return outstanding_ack_counter > 0;
-	}
-
 	void increment_outstanding_send_reqs()
 	{
 		outstanding_send_reqs++;
@@ -544,10 +524,6 @@ public:
 			rank_comm.tx_tail = wire_rx_consumed;
 		}
 	}
-
-	/* Wait for any outstanding requests as necessary. Should be called before
-	   the GIN comm is destructed. Acquires/releases ep_lock internally. */
-	int await_pending_requests() EXCLUDES(get_ep_lock()) override;
 
 	/**
 	 * Spin-wait until the per-peer outstanding window has at least one free
@@ -677,9 +653,10 @@ private:
 	   the next rail after GIN_REQS_PER_DOORBELL. Guarded by ep_lock. */
 	uint32_t pinned_rail_run = 0;
 	/* Number of send requests of this comm (write, metadata send, ACK send)
-	   that exist. Each one points at this comm until it is destroyed.
-	   Incremented where the request is created, decremented in its
-	   destructor. Guarded by ep_lock. */
+	   that exist. Each one points at this comm until it is destroyed, so
+	   closeColl waits for zero before it deletes the comm. Incremented
+	   where the request is created, decremented in its destructor. Guarded
+	   by ep_lock. */
 	uint32_t outstanding_send_reqs = 0;
 	/* Set when the first send request of this comm failed during closeColl
 	   because the peer endpoint is closed. Guarded by ep_lock. */
@@ -696,11 +673,6 @@ private:
 	 * rank. */
 	std::unordered_map<uint64_t, nccl_net_ofi_gin_iputsignal_recv_req *>
 		outstanding_iput_signal_recv_reqs;
-
-	/* --- TIER 3: progress / ack flush path --- */
-	/* Number of outstanding RDMA writes for signal delivery acknowledgement.
-	   Used to wait for remaining acknowledgements on communicator close. */
-	uint32_t outstanding_ack_counter = 0;
 
 	/* --- TIER 4: signal delivery (build_signal_work / apply_signal_work) --- */
 	/* Map from pointers to memory registration handle. Used to look up
