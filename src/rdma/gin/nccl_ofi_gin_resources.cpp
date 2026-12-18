@@ -490,6 +490,7 @@ nccl_ofi_gin_resources::nccl_ofi_gin_resources(const std::shared_ptr<nccl_net_of
       req_fl(nullptr, &freelist_deleter),
       rx_buff_fl(nullptr, &freelist_deleter),
       ack_send_fl(nullptr, &freelist_deleter),
+      flush_buff_fl(nullptr, &freelist_deleter),
       comm_id_pool(NCCL_GIN_MAX_COMMS)
 {
 	auto num_rails = gin_ep.get_num_rails();
@@ -529,26 +530,22 @@ nccl_ofi_gin_resources::nccl_ofi_gin_resources(const std::shared_ptr<nccl_net_of
 
 void nccl_ofi_gin_resources::init_flush_buffers(uint16_t num_rails)
 {
-	size_t flush_buff_size = NCCL_OFI_DEFAULT_CPU_CACHE_LINE_SIZE * num_rails;
+	size_t flush_buff_size = NCCL_OFI_GIN_FLUSH_SLOT_SIZE * num_rails;
 
 	auto cleanup = [&]() {
 		if (flush_buff_gpu_mr_handle) { gin_ep.dereg_mr(flush_buff_gpu_mr_handle); flush_buff_gpu_mr_handle = nullptr; }
 		if (flush_buff_gpu) { nccl_net_ofi_gpu_mem_free(flush_buff_gpu); flush_buff_gpu = nullptr; }
-		if (flush_buff_mr_handle) { gin_ep.dereg_mr(flush_buff_mr_handle); flush_buff_mr_handle = nullptr; }
-		if (flush_buff) { std::free(flush_buff); flush_buff = nullptr; }
+		flush_buff_fl.reset();
 	};
 
-	flush_buff = std::aligned_alloc(NCCL_OFI_DEFAULT_CPU_CACHE_LINE_SIZE, flush_buff_size);
-	if (!flush_buff) {
-		throw std::runtime_error("Failed to allocate flush buffer");
-	}
-
 	try {
-		auto ckey = nccl_ofi_mr_ckey_mk_vec(flush_buff, flush_buff_size, nullptr);
-		if (gin_ep.reg_mr(&ckey, NCCL_PTR_HOST, &flush_buff_mr_handle, 0,
-				  nccl_ofi_mr_reg_log_level::WARN) != 0) {
-			throw std::runtime_error("Failed to register flush buffer");
-		}
+		/* Per-request host slot blocks. Each iflush allocates its own
+		   block, so overlapping flushes cannot satisfy each other's completion state. */
+		flush_buff_fl.reset(new nccl_ofi_freelist(flush_buff_size, 64, 64, 0, nullptr,
+							  nullptr, gin_ep.freelist_regmr_fn,
+							  gin_ep.freelist_deregmr_fn, &gin_ep,
+							  NCCL_OFI_DEFAULT_CPU_CACHE_LINE_SIZE,
+							  "GIN Flush Buffers", true));
 
 		if (nccl_net_ofi_gpu_mem_alloc(&flush_buff_gpu, flush_buff_size) != 0) {
 			throw std::runtime_error("Failed to allocate GPU flush buffer");
@@ -562,14 +559,14 @@ void nccl_ofi_gin_resources::init_flush_buffers(uint16_t num_rails)
 
 		/* Fill GPU buffer with sentinel. Polling host buffer for this
 		   value after fi_read confirms all prior operations are fenced. */
-		uint64_t sentinel_line[NCCL_OFI_DEFAULT_CPU_CACHE_LINE_SIZE / sizeof(uint64_t)];
+		uint64_t sentinel_line[NCCL_OFI_GIN_FLUSH_SLOT_SIZE / sizeof(uint64_t)];
 		for (auto &v : sentinel_line) {
 			v = NCCL_OFI_GIN_FLUSH_SENTINEL_VAL;
 		}
 		for (uint16_t i = 0; i < num_rails; i++) {
 			if (nccl_net_ofi_gpu_mem_copy_host_to_device(
 				    static_cast<uint8_t *>(flush_buff_gpu) +
-					    (NCCL_OFI_DEFAULT_CPU_CACHE_LINE_SIZE * i),
+					    (NCCL_OFI_GIN_FLUSH_SLOT_SIZE * i),
 				    sentinel_line, sizeof(sentinel_line)) != 0) {
 				throw std::runtime_error("Failed to init GPU flush buffer sentinel");
 			}
@@ -596,14 +593,8 @@ nccl_ofi_gin_resources::~nccl_ofi_gin_resources()
 		nccl_net_ofi_gpu_mem_free(flush_buff_gpu);
 		flush_buff_gpu = nullptr;
 	}
-	if (flush_buff_mr_handle) {
-		gin_ep.dereg_mr(flush_buff_mr_handle);
-		flush_buff_mr_handle = nullptr;
-	}
-	if (flush_buff) {
-		std::free(flush_buff);
-		flush_buff = nullptr;
-	}
+	/* Host flush slot blocks are deregistered and freed with the freelist */
+	flush_buff_fl.reset();
 
 	/* For non-endpoint-MR providers, we first close the OFI endpoint, then
 	   let resources clean up in reverse-order. */
