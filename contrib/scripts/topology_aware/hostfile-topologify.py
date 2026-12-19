@@ -26,20 +26,21 @@ import time
 pagination_count = 64
 max_retries = 5
 
+
 def generate_topology_csv(input_file, output_file):
     ec2_client = boto3.client('ec2', None)
 
+    topology_records = []
+    input_position = 0
     done = False
 
-    network_to_hostname = {}
-
     while not done:
-        ip_to_hostname = {}
-        instanceid_to_hostname = {}
+        ip_to_host_records = {}
+        instanceid_to_host_records = {}
 
         # translate hostname to private ip, since PCluster uses custom
         # hostnames that the EC2 control plane doesn't see.
-        for i in range(pagination_count):
+        for _ in range(pagination_count):
             hostname = input_file.readline()
             if not hostname:
                 done = True
@@ -47,7 +48,7 @@ def generate_topology_csv(input_file, output_file):
             hostname = hostname.strip()
 
             ip = None
-            for i in range(max_retries):
+            for _ in range(max_retries):
                 try:
                     ip = socket.gethostbyname(socket.getfqdn(hostname))
                 except:
@@ -58,14 +59,16 @@ def generate_topology_csv(input_file, output_file):
                 print("Error getting ip address for %s" % (hostname))
                 sys.exit(1)
 
-            ip_to_hostname[ip] = hostname
+            host_record = (hostname, input_position)
+            input_position += 1
+            ip_to_host_records.setdefault(ip, []).append(host_record)
 
-        if len(ip_to_hostname.keys()) == 0:
+        if len(ip_to_host_records.keys()) == 0:
             break
 
-        # build instanceid -> hostname map by describing all the ips
+        # build instanceid -> host records map by describing all the ips
         # and matching ip to instance id, then translating through
-        # ip_to_hostname.
+        # ip_to_host_records.
         pagination_done = False
         next_token = ""
         while not pagination_done:
@@ -73,7 +76,7 @@ def generate_topology_csv(input_file, output_file):
                 Filters=[
                     {
                         'Name': 'network-interface.addresses.private-ip-address',
-                        'Values': list(ip_to_hostname.keys())
+                        'Values': list(ip_to_host_records.keys())
                     }
                 ],
                 MaxResults=pagination_count,
@@ -88,15 +91,18 @@ def generate_topology_csv(input_file, output_file):
                 for instance in reservation['Instances']:
                     instanceid = instance['InstanceId']
                     for network_interface in instance['NetworkInterfaces']:
+                        if 'PrivateIpAddress' not in network_interface:
+                            continue
                         private_ip = network_interface['PrivateIpAddress']
-                        if private_ip in ip_to_hostname:
-                            instanceid_to_hostname[instanceid] = ip_to_hostname[private_ip]
+                        if private_ip in ip_to_host_records:
+                            instanceid_to_host_records.setdefault(instanceid, []).extend(
+                                ip_to_host_records[private_ip])
 
         pagination_done = False
         next_token = ""
         while not pagination_done:
             response = ec2_client.describe_instance_topology(
-                InstanceIds=list(instanceid_to_hostname.keys()),
+                InstanceIds=list(instanceid_to_host_records.keys()),
                 NextToken=next_token)
 
             if 'NextToken' in response:
@@ -106,24 +112,15 @@ def generate_topology_csv(input_file, output_file):
 
             for instance in response['Instances']:
                 instanceid = instance['InstanceId']
+                topology_path = tuple(instance['NetworkNodes'])
+                for hostname, position in instanceid_to_host_records[instanceid]:
+                    topology_records.append((topology_path, position, hostname))
 
-                # NetworkNodes[2] (layer iii) is the bottom layer
-                # connected to the instance. NetworkNode[1] (layer ii)
-                # is one layer upper than NetworkNodes[2].
-                l2_node = instance['NetworkNodes'][1]
-                l3_node = instance['NetworkNodes'][2]
-
-                if network_to_hostname.get(l2_node) == None:
-                    network_to_hostname[l2_node] = {}
-                if network_to_hostname[l2_node].get(l3_node) == None:
-                    network_to_hostname[l2_node][l3_node] = []
-                network_to_hostname[l2_node][l3_node].append(
-                    instanceid_to_hostname[instanceid])
-
-    for l2 in network_to_hostname:
-        for l3 in network_to_hostname[l2]:
-            for hostname in network_to_hostname[l2][l3]:
-                output_file.write("%s\n" % (hostname))
+    # Sorting by the complete path keeps the longest common prefixes adjacent.
+    # Input position makes the ordering stable when complete paths are identical.
+    topology_records.sort(key=lambda record: (record[0], record[1]))
+    for _, _, hostname in topology_records:
+        output_file.write("%s\n" % hostname)
 
 
 if __name__ == "__main__":
