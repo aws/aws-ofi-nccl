@@ -809,7 +809,7 @@ public:
 		REQUIRES(comm_ep.ep_lock);
 
 	/* CM receiver for connection establishment */
-	nccl_ofi_cm_receiver *receiver;
+	std::unique_ptr<nccl_ofi_cm_receiver> receiver;
 
 	uint64_t num_inflight_reqs;
 
