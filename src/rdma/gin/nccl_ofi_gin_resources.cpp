@@ -345,6 +345,12 @@ static inline void get_gin_hints(struct fi_info &hints, struct fi_info *ref_info
 
 	hints.ep_attr->type = FI_EP_RDM;
 
+	/* Request transmit complete. For a reliable endpoint, a send completion
+	   then means the peer endpoint has the operation, so close can return
+	   once the sends of this rank are complete. This default applies to
+	   fi_send(); the calls that take flags add the flag themselves. */
+	hints.tx_attr->op_flags = FI_TRANSMIT_COMPLETE;
+
 	hints.domain_attr->mr_mode =
 		FI_MR_LOCAL | FI_MR_HMEM | FI_MR_VIRT_ADDR | FI_MR_ALLOCATED | FI_MR_PROV_KEY;
 	hints.domain_attr->mr_key_size = (size_t)ofi_nccl_mr_key_size();
@@ -405,6 +411,8 @@ static inline struct fi_info *get_gin_info(struct fi_info *info)
 		throw std::runtime_error("Provider does not support FI_RX_CQ_DATA");
 	} else if (results->domain_attr->cq_data_size < 4) {
 		throw std::runtime_error("Provider does not support cq_data_size of 4");
+	} else if (!(results->tx_attr->op_flags & FI_TRANSMIT_COMPLETE)) {
+		throw std::runtime_error("Provider does not support FI_TRANSMIT_COMPLETE");
 	}
 
 	return results;
@@ -626,17 +634,5 @@ int nccl_ofi_gin_resources::progress()
 
 int nccl_ofi_gin_resources::retry_pending_reqs()
 {
-	for (auto it = pending_requests.begin(); it != pending_requests.end();) {
-		auto req = *it;
-		int ret = req->post();
-		if (ret == 0) {
-			it = pending_requests.erase(it);
-		} else if (ret == -FI_EAGAIN) {
-			return 0;
-		} else {
-			return ret;
-		}
-	}
-
-	return 0;
+	return nccl_ofi_gin_retry_pending_reqs(pending_requests);
 }

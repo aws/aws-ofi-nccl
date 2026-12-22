@@ -26,6 +26,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 /**
@@ -124,13 +125,6 @@ struct nccl_ofi_gin_peer_rank_info {
 	   this, every op above threshold would request an ACK and we'd
 	   flood the receiver with standalone ACK packets. */
 	uint32_t consecutive_puts_without_ack = 0;
-
-	/* Sequence-number tracking for close-time drain.
-	   last_ack_requested_seq records tx_head at the time the most
-	   recent is_ack_requested was set on the wire.
-	   closeColl waits until a standalone ACK covers this sequence. */
-	uint32_t last_ack_requested_seq = 0;
-	bool has_pending_ack_request = false;
 
 	/**
 	 * Next-to-be-delivered sequence number, stored at target, from
@@ -498,17 +492,17 @@ public:
 	int deregMrSymLocked(nccl_ofi_rdma_gin_symm_mr_handle *mr_handle)
 		REQUIRES(get_ep_lock());
 
-	void increment_outstanding_ack_counter()
+	void increment_outstanding_send_reqs()
 	{
-		outstanding_ack_counter++;
+		outstanding_send_reqs++;
 	}
-	void decrement_outstanding_ack_counter()
+	void decrement_outstanding_send_reqs()
 	{
-		outstanding_ack_counter--;
+		outstanding_send_reqs--;
 	}
-	bool has_outstanding_ack_sends() const
+	bool has_outstanding_send_reqs() const
 	{
-		return outstanding_ack_counter > 0;
+		return outstanding_send_reqs > 0;
 	}
 
 	/**
@@ -530,10 +524,6 @@ public:
 			rank_comm.tx_tail = wire_rx_consumed;
 		}
 	}
-
-	/* Wait for any outstanding requests as necessary. Should be called before
-	   the GIN comm is destructed. Acquires/releases ep_lock internally. */
-	int await_pending_requests() EXCLUDES(get_ep_lock()) override;
 
 	/**
 	 * Spin-wait until the per-peer outstanding window has at least one free
@@ -662,6 +652,15 @@ private:
 	/* Count of ops coalesced onto pinned_rail_id so far. The pin rotates to
 	   the next rail after GIN_REQS_PER_DOORBELL. Guarded by ep_lock. */
 	uint32_t pinned_rail_run = 0;
+	/* Number of send requests of this comm (write, metadata send, ACK send)
+	   that exist. Each one points at this comm until it is destroyed, so
+	   closeColl waits for zero before it deletes the comm. Incremented
+	   where the request is created, decremented in its destructor. Guarded
+	   by ep_lock. */
+	uint32_t outstanding_send_reqs = 0;
+	/* Set when the first send request of this comm failed during closeColl
+	   because the peer endpoint is closed. Guarded by ep_lock. */
+	bool warned_send_to_closed_peer = false;
 	/* For each rail, direct-indexed table of fi_addr => peer comm rank.
 	 * Requires FI_AV_TABLE so that fi_addr_t values are dense 0-based
 	 * indices. Unused slots are set to UINT32_MAX as a sentinel. */
@@ -675,11 +674,6 @@ private:
 	std::unordered_map<uint64_t, nccl_net_ofi_gin_iputsignal_recv_req *>
 		outstanding_iput_signal_recv_reqs;
 
-	/* --- TIER 3: progress / ack flush path --- */
-	/* Number of outstanding RDMA writes for signal delivery acknowledgement.
-	   Used to wait for remaining acknowledgements on communicator close. */
-	uint32_t outstanding_ack_counter = 0;
-
 	/* --- TIER 4: signal delivery (build_signal_work / apply_signal_work) --- */
 	/* Map from pointers to memory registration handle. Used to look up
 	   GDRCopy handle for signal delivery.
@@ -691,6 +685,11 @@ private:
 		int refcnt;
 	};
 	std::unordered_map<void *, nccl_ofi_rdma_gin_mr_map_entry> mr_handle_map;
+
+	/* Base addresses that deregMrSymLocked removed from mr_handle_map. An
+	   entry stays until the same base is registered again or the comm is
+	   destroyed. Guarded by ep_lock. */
+	std::unordered_set<void *> deregistered_signal_bases;
 
 	/* --- TIER 5: setup / teardown only --- */
 	uint32_t local_comm_id;
@@ -830,6 +829,26 @@ public:
 	void begin_closing()
 	{
 		closing.store(true, std::memory_order_release);
+	}
+
+	bool is_closing() const
+	{
+		return closing.load(std::memory_order_acquire);
+	}
+
+	/* Report a send request that failed because the peer closed its endpoint
+	   while this comm closes. Only the first one of the comm is a warning. */
+	void log_send_to_closed_peer(const void *req)
+	{
+		if (!warned_send_to_closed_peer) {
+			warned_send_to_closed_peer = true;
+			NCCL_OFI_WARN("Send request %p failed while the communicator closes: "
+				      "peer endpoint is closed",
+				      req);
+		} else {
+			NCCL_OFI_TRACE(
+				NCCL_NET, "Send request %p failed, peer endpoint is closed", req);
+		}
 	}
 
 	/* Reap completed signal-delivery work from the gdrcopy worker. Called

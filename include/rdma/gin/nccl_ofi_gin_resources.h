@@ -8,6 +8,7 @@
 #include "rdma/fabric.h"
 
 #include <array>
+#include <bitset>
 #include <deque>
 #include <mutex>
 #include <stdexcept>
@@ -249,17 +250,19 @@ public:
 	}
 
 	/**
-	 * Get GIN communicator with given comm_id from map. Throw exception if
-	 * not found.
+	 * Get GIN communicator with given comm_id from map. Return nullptr if
+	 * the communicator with this id was removed. Throw exception if the id
+	 * was never set.
 	 */
-	nccl_ofi_rdma_gin_put_comm &get_comm(uint16_t comm_id)
+	nccl_ofi_rdma_gin_put_comm *get_comm(uint16_t comm_id)
 	{
-		if (OFI_UNLIKELY(comm_id >= NCCL_GIN_MAX_COMMS || gin_comms[comm_id] == nullptr)) {
+		if (OFI_UNLIKELY(comm_id >= NCCL_GIN_MAX_COMMS ||
+				 (gin_comms[comm_id] == nullptr && !closed_comm_ids[comm_id]))) {
 			NCCL_OFI_WARN("Invalid comm_id %d", comm_id);
 			throw std::runtime_error("Failed to find comm_id");
 		}
 
-		return *gin_comms[comm_id];
+		return gin_comms[comm_id];
 	}
 
 	/**
@@ -286,6 +289,7 @@ public:
 			throw std::runtime_error("Failed to remove comm_id");
 		}
 		gin_comms[comm_id] = nullptr;
+		closed_comm_ids[comm_id] = true;
 	}
 
 	nccl_ofi_rdma_gin_ep_t &get_ep()
@@ -444,6 +448,12 @@ private:
 	/* === Self-contained lookup — 8KB array at end to avoid pushing
 	   other hot members apart === */
 	std::array<nccl_ofi_rdma_gin_put_comm *, NCCL_GIN_MAX_COMMS> gin_comms{};
+
+	/* Ids of comms that remove_comm() took out of gin_comms. A set bit
+	   stays, because comm ids are never freed (see the TODO at
+	   alloc_comm_id() in the put comm constructor). If ids are ever freed,
+	   the bit of a reused id must be cleared. */
+	std::bitset<NCCL_GIN_MAX_COMMS> closed_comm_ids;
 
 	/**
 	 * Retry requests that were pending due to EAGAIN or lack of space in

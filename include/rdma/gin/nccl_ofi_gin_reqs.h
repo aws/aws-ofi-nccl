@@ -11,6 +11,7 @@
 #include "nccl_ofi_freelist.h"
 #include "nccl_ofi_tracepoint.h"
 #include <array>
+#include <deque>
 
 /**
  * The context parameter we pass to every Libfabric operation. Contains callback
@@ -109,18 +110,33 @@ public:
 				    uint16_t rail_id) = 0;
 
 	/**
-	 * Handle completion-with-error of the request. Called once, after the
-	 * error has been logged, for every error completion other than
-	 * FI_ECANCELED. The error is still returned to the caller of
-	 * progress().
+	 * Handle completion-with-error of the request. Called once for every
+	 * error completion. The default ignores FI_ECANCELED, and logs and
+	 * returns any other error.
 	 *
-	 * The default does nothing. A request type that releases itself in
-	 * handle_cq_entry() can override this to do the same here, because no
-	 * other completion will arrive for the request.
+	 * A request type that releases itself in handle_cq_entry() can override
+	 * this to do the same here, because no other completion will arrive for
+	 * the request.
+	 *
+	 * @return 0: progress continues
+	 * @return negative: progress fails with this error
 	 */
-	virtual void handle_error_completion()
-	{
-	}
+	virtual int handle_error_completion(struct fid_cq *cq, struct fi_cq_err_entry *err_entry);
+
+	/**
+	 * Handle a post() that failed with an error other than -FI_EAGAIN, on
+	 * the first post or on a retry from the pending queue. Libfabric did
+	 * not accept the operation, so no completion follows. The default keeps
+	 * the request and returns the error. A send request logs the error
+	 * here.
+	 *
+	 * @param rc: return code of post()
+	 * @param released: set to true if the request released itself
+	 *
+	 * @return 0: progress continues
+	 * @return negative: progress fails with this error
+	 */
+	virtual int handle_post_error(int rc, bool *released);
 
 #if HAVE_NVTX_TRACING || HAVE_LIBLTTNG_UST
 	/**
@@ -154,6 +170,16 @@ protected:
 				       uint16_t rail_id) override;
 	} ctx;
 };
+
+/**
+ * Post each request of the pending queue in order, and stop at the first
+ * -FI_EAGAIN. A post that fails with any other error goes to the request's
+ * handle_post_error(). A request that released itself leaves the queue.
+ *
+ * @return 0: all requests posted, or a post returned -FI_EAGAIN
+ * @return negative: the first error that handle_post_error() returned
+ */
+int nccl_ofi_gin_retry_pending_reqs(std::deque<nccl_net_ofi_gin_op_req_t *> &pending_requests);
 
 /**
  * Request type for posted receive buffers
@@ -190,15 +216,17 @@ private:
  * Note: This request must be allocated from gin_comm->resources request pool.
  * It remains allocated until the callback (handle_cq_entry, or
  * handle_error_completion if the send failed) is invoked, at which point it
- * 1) updates gin_comm->outstanding_ack_counter
- * 2) deletes itself (returns to request pool)
+ * deletes itself (returns to request pool). While it exists, it is counted in
+ * gin_comm->outstanding_send_reqs.
  */
 class nccl_net_ofi_gin_sendack_req_t : public nccl_net_ofi_gin_op_req_t {
 public:
 	int handle_cq_entry(struct fi_cq_entry * /*cq_entry_base*/, fi_addr_t /*src_addr*/,
 			    uint16_t /*rail_id*/) override;
 
-	void handle_error_completion() override;
+	int handle_error_completion(struct fid_cq *cq, struct fi_cq_err_entry *err_entry) override;
+
+	int handle_post_error(int rc, bool *released) override;
 
 	nccl_net_ofi_gin_sendack_req_t(nccl_ofi_rdma_gin_put_comm &gin_comm_arg, fid_ep *ep_arg,
 					int rail_id_arg,
@@ -217,9 +245,8 @@ public:
 
 private:
 	/**
-	 * Release a finished ACK send, whether it succeeded or failed: take it
-	 * off gin_comm's outstanding_ack_counter and return the request to the
-	 * pool. The request must not be used afterwards.
+	 * Release a finished ACK send, whether it succeeded or failed: return
+	 * the request to the pool. The request must not be used afterwards.
 	 */
 	void release();
 
@@ -409,7 +436,19 @@ public:
 	int handle_cq_entry(struct fi_cq_entry *cq_entry_base, fi_addr_t src_addr,
 			    uint16_t rail_id) override;
 
+	int handle_error_completion(struct fid_cq *cq, struct fi_cq_err_entry *err_entry) override;
+
+	int handle_post_error(int rc, bool *released) override;
+
+	virtual ~nccl_net_ofi_gin_write_req_t() override;
+
 private:
+	/**
+	 * Release a finished write, whether it succeeded or failed: return the
+	 * request to the pool. The request must not be used afterwards.
+	 */
+	void release();
+
 	struct fid_ep *ep;
 	void *src;
 	size_t size;
@@ -489,9 +528,19 @@ public:
 	int handle_cq_entry(struct fi_cq_entry *cq_entry_base, fi_addr_t src_addr,
 			    uint16_t rail_id_arg) override;
 
+	int handle_error_completion(struct fid_cq *cq, struct fi_cq_err_entry *err_entry) override;
+
+	int handle_post_error(int rc, bool *released) override;
+
 	virtual ~nccl_net_ofi_gin_metadata_send_req_t() override;
 
 private:
+	/**
+	 * Release a finished metadata send, whether it succeeded or failed: return the
+	 * request to the pool. The request must not be used afterwards.
+	 */
+	void release();
+
 	struct fid_ep *ep;
 	uint16_t rail_id;
 	nccl_ofi_freelist::fl_entry *metadata_elem;
