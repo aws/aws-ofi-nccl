@@ -13,3 +13,4 @@ gin_put_gdaki_gpu
 gin_signal_gdaki_gpu
 gin_gdaki_backend_version
 rma_connect_abort
+close_security

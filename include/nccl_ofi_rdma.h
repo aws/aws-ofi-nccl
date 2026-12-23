@@ -10,9 +10,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <deque>
 #include <mutex>
+#include <vector>
 
 #include "nccl_ofi.h"
 #include "cm/nccl_ofi_cm.h"
@@ -318,6 +320,12 @@ typedef struct nccl_net_ofi_rdma_close_msg {
 	/* Comm ID provided by the sender */
 	uint32_t send_comm_id;
 } nccl_net_ofi_rdma_close_msg_t;
+static_assert(sizeof(nccl_net_ofi_rdma_close_msg_t) == 24,
+	      "Wrong size for RDMA close message");
+static_assert(offsetof(nccl_net_ofi_rdma_close_msg_t, ctrl_counter) == 8,
+	      "RDMA close message ctrl_counter offset changed");
+static_assert(offsetof(nccl_net_ofi_rdma_close_msg_t, send_comm_id) == 16,
+	      "RDMA close message send_comm_id offset changed");
 
 /* Flush data that is populated during a flush operation */
 typedef struct nccl_net_ofi_flush_data {
@@ -417,6 +425,9 @@ class nccl_net_ofi_rdma_context : public nccl_net_ofi_context {
 public:
 	int handle_cq_entry(nccl_net_ofi_ep_t &ep, struct fi_cq_entry *cq_entry,
 			    uint16_t rail_id) REQUIRES(ep.ep_lock) override;
+	int handle_cq_entry_with_src(nccl_net_ofi_ep_t &ep, struct fi_cq_entry *cq_entry,
+			      fi_addr_t src_addr, uint16_t rail_id)
+		REQUIRES(ep.ep_lock) override;
 	int handle_error_entry(nccl_net_ofi_ep_t &ep, struct fid_cq *cq,
 			       struct fi_cq_err_entry *err_entry,
 			       uint16_t rail_id) REQUIRES(ep.ep_lock) override;
@@ -621,9 +632,22 @@ public:
 #endif
 
 	bool received_close_message;
+	/* True once all peer rail addresses have been inserted into the AVs.
+	 * A CLOSE received before this point is not authenticated and is dropped. */
+	bool peer_addresses_valid;
 	/* Counters for total sent and received control messages */
 	uint64_t n_ctrl_received;
 	uint64_t n_ctrl_expected;
+
+	/**
+	 * Validate and, if accepted, record a received CLOSE message.
+	 *
+	 * This method never modifies close state on rejection. Source matching
+	 * is valid only for close-enabled, source-authenticated operation.
+	 */
+	int accept_close_message(const nccl_net_ofi_rdma_close_msg_t *close_msg,
+			 uint16_t rail_id, fi_addr_t src_addr,
+			 bool close_enabled, bool source_auth_active);
 
 	bool comm_active;
 
@@ -1471,6 +1495,18 @@ public:
 	/* Address vector handle */
 	ofi_av_ptr av;
 
+	/* Canonical raw-address to fi_addr_t mappings for this rail's AV.
+	 * Protected by the owning endpoint's ep_lock. */
+	struct av_addr_cache_entry {
+		char addr[MAX_EP_ADDR];
+		size_t addr_len;
+		fi_addr_t fi_addr;
+	};
+	std::vector<av_addr_cache_entry> av_addr_cache;
+
+	/* Insert a raw endpoint address once and reuse its canonical mapping. */
+	int av_insert(const void *addr, size_t addr_len, fi_addr_t *fi_addr);
+
 	/* Local libfabric endpoint handle */
 	ofi_ep_ptr ofi_ep;
 
@@ -1767,6 +1803,12 @@ public:
 	/* Number of control rails */
 	uint16_t num_control_rails;
 
+	/* True when FI_SOURCE is active for this endpoint's receives */
+	bool source_auth_active = false;
+
+	/* Count of malformed/unauthenticated packets dropped and reposted */
+	std::atomic<uint64_t> dropped_rx_packets{0};
+
 	/*
 	 * The members below own the endpoint's resources and release them in
 	 * their destructors, which run in reverse declaration order, also when
@@ -1991,8 +2033,10 @@ public:
 	 */
 	inline nccl_net_ofi_comm *rdma_device_get_comm(uint32_t local_comm_id) const
 	{
-		assert(local_comm_id < NCCL_OFI_RDMA_MAX_COMMS);
-		assert(local_comm_id < num_comm_ids);
+		if (OFI_UNLIKELY(local_comm_id >= NCCL_OFI_RDMA_MAX_COMMS ||
+				 local_comm_id >= num_comm_ids)) {
+			return nullptr;
+		}
 		return comms[local_comm_id];
 	}
 
@@ -2012,14 +2056,12 @@ public:
 	 */
 	inline nccl_net_ofi_rdma_send_comm *rdma_device_get_send_comm(uint32_t local_comm_id) const
 	{
-		auto s_comm = static_cast<nccl_net_ofi_rdma_send_comm *>
-			(rdma_device_get_comm(local_comm_id));
-		if (OFI_UNLIKELY(s_comm == nullptr)) {
-			/* Received a ctrl message for a non-existent send comm */
+		auto comm = rdma_device_get_comm(local_comm_id);
+		if (OFI_UNLIKELY(comm == nullptr || comm->type != NCCL_NET_OFI_SEND_COMM)) {
+			/* Received a ctrl message for a non-existent or wrong-type comm */
 			return nullptr;
 		}
-		assert(s_comm->type == NCCL_NET_OFI_SEND_COMM);
-		return s_comm;
+		return static_cast<nccl_net_ofi_rdma_send_comm *>(comm);
 	}
 
 	/**
@@ -2027,14 +2069,12 @@ public:
 	 */
 	inline nccl_net_ofi_rdma_recv_comm *rdma_device_get_recv_comm(uint32_t local_comm_id) const
 	{
-		auto r_comm = static_cast<nccl_net_ofi_rdma_recv_comm *>
-			(rdma_device_get_comm(local_comm_id));
-		if (OFI_UNLIKELY(r_comm == nullptr)) {
-			/* Received a message for a non-existent recv comm */
+		auto comm = rdma_device_get_comm(local_comm_id);
+		if (OFI_UNLIKELY(comm == nullptr || comm->type != NCCL_NET_OFI_RECV_COMM)) {
+			/* Received a message for a non-existent or wrong-type comm */
 			return nullptr;
 		}
-		assert(r_comm->type == NCCL_NET_OFI_RECV_COMM);
-		return r_comm;
+		return static_cast<nccl_net_ofi_rdma_recv_comm *>(comm);
 	}
 
 	/* Number of rails */
