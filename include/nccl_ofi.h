@@ -655,6 +655,27 @@ public:
 				    uint16_t rail_id) REQUIRES(ep.ep_lock) = 0;
 
 	/**
+	 * Source-aware callback invoked for RDMA receive completions.
+	 *
+	 * Transports which do not consume source addresses retain the default
+	 * forwarding behavior. The source is only meaningful for receives, and
+	 * may be FI_ADDR_NOTAVAIL when the provider cannot map it.
+	 *
+	 * @param ep: the endpoint whose CQ is being polled. The caller
+	 *             holds its ep_lock.
+	 * @param cq_entry: cq entry from Libfabric
+	 * @param src_addr: source address returned by fi_cq_readfrom()
+	 * @param rail_id: the rail on which the cq entry arrived
+	 */
+	virtual int handle_cq_entry_with_src(nccl_net_ofi_ep_t &ep,
+					     struct fi_cq_entry *cq_entry,
+					     fi_addr_t src_addr, uint16_t rail_id)
+		REQUIRES(ep.ep_lock)
+	{
+		return handle_cq_entry(ep, cq_entry, rail_id);
+	}
+
+	/**
 	 * Callback to be invoked upon completion-with-error of the request
 	 *
 	 * @param ep: the endpoint whose CQ is being polled. The caller

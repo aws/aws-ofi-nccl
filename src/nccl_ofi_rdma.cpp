@@ -4,8 +4,11 @@
 #include "config.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstring>
 #include <deque>
 #include <stdexcept>
+#include <thread>
 
 #include <assert.h>
 #include <inttypes.h>
@@ -161,15 +164,19 @@ static inline int check_post_rx_buff_req(nccl_net_ofi_rdma_ep_t &ep,
 
 
 /*
- * Get close message from rx buffer
+ * Get the message type from an unsolicited receive.
+ *
+ * The caller must first verify that the completion contains at least one
+ * byte. The wire type occupies the low four bits of the first byte on the
+ * supported little-endian platforms.
  */
-static inline nccl_net_ofi_rdma_close_msg_t *rx_get_close_msg
+static inline nccl_ofi_rdma_msg_type_t rx_get_msg_type
 	(rdma_rx_buff_req *rx_buff_data)
 {
-	nccl_net_ofi_rdma_close_msg_t *close_msg =
-		(nccl_net_ofi_rdma_close_msg_t *)rx_buff_data->rx_buff_fl_elem->ptr;
-	assert(close_msg->type == NCCL_OFI_RDMA_MSG_CLOSE);
-	return close_msg;
+	const uint8_t *data =
+		(const uint8_t *)rx_buff_data->rx_buff_fl_elem->ptr;
+	return (nccl_ofi_rdma_msg_type_t)(data[0] &
+		((1U << NCCL_OFI_RDMA_CTRL_TYPE_BITS) - 1));
 }
 
 /**
@@ -185,6 +192,44 @@ static nccl_net_ofi_rdma_close_msg_t *rdma_send_close_get_msg
 nccl_net_ofi_rdma_ep_t *nccl_net_ofi_rdma_send_comm::get_ep() const
 {
 	return (nccl_net_ofi_rdma_ep_t *)this->ep.get();
+}
+
+/*
+ * Insert a raw address into this rail's AV once and reuse the canonical
+ * mapping for subsequent communicators. Callers hold the endpoint lock.
+ */
+int nccl_net_ofi_rdma_ep_rail_t::av_insert(const void *addr, size_t addr_len,
+					   fi_addr_t *fi_addr)
+{
+	if (OFI_UNLIKELY(addr == nullptr || fi_addr == nullptr ||
+			 addr_len == 0 || addr_len > MAX_EP_ADDR)) {
+		NCCL_OFI_WARN("Invalid endpoint address length %zu (maximum %d)",
+			      addr_len, MAX_EP_ADDR);
+		return -EINVAL;
+	}
+
+	for (const auto &entry : this->av_addr_cache) {
+		if (entry.addr_len == addr_len &&
+		    memcmp(entry.addr, addr, addr_len) == 0) {
+			*fi_addr = entry.fi_addr;
+			return 0;
+		}
+	}
+
+	int ret = fi_av_insert(this->av.get(), addr, 1, fi_addr, 0, nullptr);
+	if (OFI_UNLIKELY(ret != 1)) {
+		NCCL_OFI_WARN("Unable to insert address into address vector: %s",
+			      fi_strerror(-ret));
+		return ret < 0 ? ret : -EIO;
+	}
+
+	av_addr_cache_entry entry = {};
+	memcpy(entry.addr, addr, addr_len);
+	entry.addr_len = addr_len;
+	entry.fi_addr = *fi_addr;
+	this->av_addr_cache.push_back(entry);
+
+	return 0;
 }
 
 /*
@@ -927,118 +972,177 @@ int nccl_net_ofi_rdma_recv_comm::handle_eager_recv(
 
 static int finish_connect(nccl_net_ofi_rdma_send_comm *s_comm);
 
-static int handle_close_msg_recv(nccl_net_ofi_rdma_ep_t &ep, nccl_net_ofi_rdma_req *rx_buff_req)
+static int handle_close_msg_recv(nccl_net_ofi_rdma_ep_t &ep,
+				 nccl_net_ofi_rdma_req *rx_buff_req,
+				 uint16_t rail_id, fi_addr_t src_addr)
 	REQUIRES(ep.ep_lock)
 {
-
 	rdma_rx_buff_req *rx_buff_data = static_cast<rdma_rx_buff_req *>(rx_buff_req);
-
 	nccl_net_ofi_rdma_device_t *device = ep.rdma_endpoint_get_device();
-
 	nccl_net_ofi_rdma_close_msg_t *close_msg =
-		rx_get_close_msg(rx_buff_data);
+		(nccl_net_ofi_rdma_close_msg_t *)rx_buff_data->rx_buff_fl_elem->ptr;
 
-	nccl_net_ofi_rdma_send_comm *s_comm = device->rdma_device_get_send_comm(close_msg->send_comm_id);
-	if (s_comm == nullptr) {
-		/* We already destroyed this s_comm. */
-		NCCL_OFI_WARN("Received close message for non-existent send comm id %u",
-			      close_msg->send_comm_id);
-		return -EINVAL;
+	nccl_net_ofi_rdma_send_comm *s_comm =
+		device->rdma_device_get_send_comm(close_msg->send_comm_id);
+	if (OFI_UNLIKELY(s_comm == nullptr)) {
+		return -ENOENT;
 	}
 
-	assert(s_comm->received_close_message == false);
-	s_comm->received_close_message = true;
-	s_comm->n_ctrl_expected = close_msg->ctrl_counter;
+	/* fi_addr_t values are relative to the receiving rail's AV. A completion
+	 * received on another endpoint must not be source-checked against it,
+	 * even when the numeric addresses happen to collide. */
+	if (OFI_UNLIKELY(s_comm->ep.get() != &ep)) {
+		return -EACCES;
+	}
 
-	return ep.repost_rx_buff(rx_buff_req);
+	return s_comm->accept_close_message(close_msg, rail_id, src_addr,
+					    !ofi_nccl_disable_close_message(),
+					    ep.source_auth_active);
+}
+
+/*
+ * Drop a rejected receive completion and repost its RX buffer exactly once.
+ * Rejected packets must not propagate into CQ progress errors.
+ */
+static int drop_rx_buff(nccl_net_ofi_rdma_ep_t *ep,
+			nccl_net_ofi_rdma_req *rx_buff_req, uint16_t rail_id,
+			const char *reason, uint64_t detail, fi_addr_t src_addr)
+	REQUIRES(ep->ep_lock)
+{
+	uint64_t drops = ep->dropped_rx_packets.fetch_add(1, std::memory_order_relaxed) + 1;
+
+	if (drops == 1 || (drops % 1024) == 0) {
+		NCCL_OFI_WARN("Dropped rx packet: %s (rail %u, src %llu, detail %llu, total %llu)",
+			      reason, rail_id, (unsigned long long)src_addr,
+			      (unsigned long long)detail, (unsigned long long)drops);
+	}
+
+	int ret = ep->repost_rx_buff(rx_buff_req);
+	if (OFI_UNLIKELY(ret != 0)) {
+		NCCL_OFI_WARN("Failed to repost dropped rx buffer: %d", ret);
+	}
+	return ret;
 }
 
 /**
- * @brief	Handle receiving a rx buffer message. These are:
- * 		connect messages (l_comm), connect response messages (s_comm),
- * 		RDMA control messages (s_comm), eager messages (r_comm).
+ * @brief	Handle receiving an unsolicited rx buffer message: eager data or
+ * 		unauthenticated-CLOSE candidate. All malformed, unknown, and
+ * 		unauthenticated packets are dropped and their RX buffers are
+ * 		reposted. Only genuine internal/repost errors are returned to CQ
+ * 		processing.
  */
 static inline int handle_rx_buff_recv(nccl_net_ofi_rdma_ep_t &ep,
-				      nccl_net_ofi_rdma_device_t *device, uint16_t rail_id,
+				      nccl_net_ofi_rdma_device_t *device,
+				      uint16_t rail_id,
 				      struct fi_cq_data_entry *cq_entry,
-				      nccl_net_ofi_rdma_req *rx_buff_req, bool eager)
+				      nccl_net_ofi_rdma_req *rx_buff_req,
+				      bool has_remote_cq_data, fi_addr_t src_addr)
 	REQUIRES(ep.ep_lock)
 {
-	int ret = 0;
-	rdma_rx_buff_req *rx_buff_data = NULL;
-	nccl_net_ofi_rdma_recv_comm *r_comm = NULL;
-
-	if (OFI_UNLIKELY(rx_buff_req == NULL)) {
+	if (OFI_UNLIKELY(rx_buff_req == nullptr)) {
 		NCCL_OFI_WARN("RECV event had NULL ctx!");
 		return -EINVAL;
 	}
-	nccl_net_ofi_rdma_req_type_t expected = eager ? NCCL_OFI_RDMA_EAGER_RX_BUFF
-						       : NCCL_OFI_RDMA_CTRL_RX_BUFF;
-	if (OFI_UNLIKELY(rx_buff_req->get_type() != expected)) {
-		NCCL_OFI_WARN("Invalid non-rx_buff request as ctx!");
-		return -EINVAL;
-	}
-	auto *rx_req = static_cast<rdma_rx_buff_req *>(rx_buff_req);
 
-	rx_buff_data = rx_req;
+	rdma_rx_buff_req *rx_buff_data = static_cast<rdma_rx_buff_req *>(rx_buff_req);
+	if (OFI_UNLIKELY(rx_buff_data->ep != &ep)) {
+		NCCL_OFI_WARN("RX request belongs to a different endpoint");
+		return -EACCES;
+	}
+
+	nccl_net_ofi_rdma_ep_rail_t *rx_rail = rx_buff_data->rail;
+
+	if (OFI_UNLIKELY(cq_entry->len > rx_buff_data->buff_len)) {
+		return drop_rx_buff(&ep, rx_buff_req, rail_id,
+				    "length exceeds RX buffer", cq_entry->len, src_addr);
+	}
+
 	rx_buff_data->recv_len = cq_entry->len;
 
-
-	/* Make sure the rx message is coming from the right place */
-	assert(rx_buff_data->ep == &ep);
-	if (eager) {
-		/* Eager messages should be received on data rails */
-		assert(rx_buff_data->rail == ep.rdma_endpoint_get_rail(rail_id));
-	} else {
-		/* Non-eager messages should be received on the control rail */
-		assert(rx_buff_data->rail == ep.rdma_endpoint_get_control_rail(rail_id));
-	}
-
-	/* The first 4 bits are the type, but we don't have a base
-	 * header type.  So cast to a close message and lookup the
-	 * type from there. */
-	nccl_ofi_rdma_msg_type_t msg_type = eager ? (nccl_ofi_rdma_msg_type_t)NCCL_OFI_RDMA_MSG_EAGER
-	                                          : rx_get_close_msg(rx_buff_data)->type;
-
-	switch (msg_type) {
-	case NCCL_OFI_RDMA_MSG_CLOSE:
-		assert(cq_entry->len == sizeof(nccl_net_ofi_rdma_close_msg_t));
-
-		ret = handle_close_msg_recv(ep, rx_buff_req);
-
-		break;
-	case NCCL_OFI_RDMA_MSG_EAGER:
-		/* Eager message receive completion */
-
-		r_comm = device->rdma_device_get_recv_comm(GET_COMM_ID_FROM_IMM(cq_entry->data));
-		if (OFI_UNLIKELY(r_comm == nullptr)) {
-			/* Received eager completion for non-existent recv
-			   communicator. This is possible in case of a
-			   communicator abort, but it shouldn't happen as long
-			   as all communicators are closed after abort. */
-			NCCL_OFI_WARN("Received eager message for non-existent r_comm (%lu)",
-				      GET_COMM_ID_FROM_IMM(cq_entry->data));
-			ret = -EINVAL;
-			goto exit;
+	if (rx_rail->is_ctrl) {
+		/* Control rails carry only unsolicited CLOSE receives. */
+		if (OFI_UNLIKELY(has_remote_cq_data ||
+				 rx_buff_req->get_type() != NCCL_OFI_RDMA_CTRL_RX_BUFF)) {
+			return drop_rx_buff(&ep, rx_buff_req, rail_id,
+					    "control/data rail or CQ-data mismatch", 0, src_addr);
 		}
 
-		/* The comm ID in the immediate data must name a comm on the
-		   endpoint whose CQ is being polled */
-		assert(r_comm->ep.get() == &ep);
+		/* Do not read the type nibble for an empty completion. */
+		if (OFI_UNLIKELY(cq_entry->len < 1)) {
+			return drop_rx_buff(&ep, rx_buff_req, rail_id,
+					    "short control message", cq_entry->len, src_addr);
+		}
 
-		ret = r_comm->handle_eager_recv(ep, GET_SEQ_NUM_FROM_IMM(cq_entry->data),
-						rx_buff_req, rail_id);
+		nccl_ofi_rdma_msg_type_t msg_type = rx_get_msg_type(rx_buff_data);
+		if (OFI_UNLIKELY(msg_type != NCCL_OFI_RDMA_MSG_CLOSE)) {
+			return drop_rx_buff(&ep, rx_buff_req, rail_id,
+					    "unexpected control message type", msg_type, src_addr);
+		}
+
+		/* The exact-length check is a runtime check in NDEBUG builds. */
+		if (OFI_UNLIKELY(cq_entry->len != sizeof(nccl_net_ofi_rdma_close_msg_t))) {
+			return drop_rx_buff(&ep, rx_buff_req, rail_id,
+					    "invalid CLOSE length", cq_entry->len, src_addr);
+		}
+
+		int ret = handle_close_msg_recv(ep, rx_buff_req, rail_id, src_addr);
 		if (OFI_UNLIKELY(ret != 0)) {
-			goto exit;
+			nccl_net_ofi_rdma_close_msg_t *close_msg =
+				(nccl_net_ofi_rdma_close_msg_t *)rx_buff_data->rx_buff_fl_elem->ptr;
+			return drop_rx_buff(&ep, rx_buff_req, rail_id,
+					    "unauthenticated or invalid CLOSE",
+					    close_msg->send_comm_id, src_addr);
 		}
-		break;
-	default:
-		NCCL_OFI_WARN("Recv completion with unexpected type");
-		ret = -EINVAL;
-		goto exit;
+
+		/* Accepted CLOSE is reposted by the dispatcher. */
+		return ep.repost_rx_buff(rx_buff_req);
 	}
-exit:
-	return ret;
+
+	/* Data rails carry only EAGER receives with remote CQ data. */
+	if (OFI_UNLIKELY(!has_remote_cq_data ||
+			 rx_buff_req->get_type() != NCCL_OFI_RDMA_EAGER_RX_BUFF)) {
+		return drop_rx_buff(&ep, rx_buff_req, rail_id,
+				    "data/control rail or CQ-data mismatch", 0, src_addr);
+	}
+
+	if (OFI_UNLIKELY(cq_entry->len < NCCL_OFI_EAGER_HEADER_SIZE)) {
+		return drop_rx_buff(&ep, rx_buff_req, rail_id,
+				    "short EAGER message", cq_entry->len, src_addr);
+	}
+
+	uint32_t comm_id = GET_COMM_ID_FROM_IMM(cq_entry->data);
+	nccl_net_ofi_rdma_recv_comm *r_comm = device->rdma_device_get_recv_comm(comm_id);
+	if (OFI_UNLIKELY(r_comm == nullptr)) {
+		return drop_rx_buff(&ep, rx_buff_req, rail_id,
+				    "EAGER for unknown receive comm", comm_id, src_addr);
+	}
+
+	/* As with CLOSE, the source address belongs to the receiving
+	 * endpoint's AV and cannot authenticate a communicator on a different
+	 * endpoint. */
+	if (OFI_UNLIKELY(r_comm->ep.get() != &ep)) {
+		return drop_rx_buff(&ep, rx_buff_req, rail_id,
+				    "EAGER for receive comm on another endpoint",
+				    comm_id, src_addr);
+	}
+
+	if (OFI_UNLIKELY(rail_id >= r_comm->num_rails)) {
+		return drop_rx_buff(&ep, rx_buff_req, rail_id,
+				    "EAGER rail out of range", comm_id, src_addr);
+	}
+
+	fi_addr_t expected_addr = r_comm->data_rails[rail_id].remote_addr;
+	if (ep.source_auth_active &&
+	    OFI_UNLIKELY(src_addr == FI_ADDR_NOTAVAIL ||
+			 expected_addr == FI_ADDR_NOTAVAIL ||
+			 src_addr != expected_addr)) {
+		return drop_rx_buff(&ep, rx_buff_req, rail_id,
+				    "EAGER source mismatch", comm_id, src_addr);
+	}
+
+	/* Accepted EAGER transfers RX-buffer ownership to the recv comm. */
+	return r_comm->handle_eager_recv(ep, GET_SEQ_NUM_FROM_IMM(cq_entry->data),
+					 rx_buff_req, rail_id);
 }
 
 /**
@@ -1216,9 +1320,11 @@ nccl_net_ofi_rdma_req *nccl_net_ofi_rdma_context::get_req(uint16_t rail_id)
  * @return	0, on success
  *		error, on others
  */
-int nccl_net_ofi_rdma_context::handle_cq_entry(nccl_net_ofi_ep_t &ep,
-					       struct fi_cq_entry *cq_entry_base,
-					       uint16_t rail_id)
+int nccl_net_ofi_rdma_context::handle_cq_entry_with_src(nccl_net_ofi_ep_t &ep,
+						      struct fi_cq_entry *cq_entry_base,
+						      fi_addr_t src_addr,
+						      uint16_t rail_id)
+	REQUIRES(ep.ep_lock)
 {
 	int ret = 0;
 	auto cq_entry = reinterpret_cast<fi_cq_data_entry *>(cq_entry_base);
@@ -1247,7 +1353,7 @@ int nccl_net_ofi_rdma_context::handle_cq_entry(nccl_net_ofi_ep_t &ep,
 		/* Receive completions */
 		ret = handle_rx_buff_recv(static_cast<nccl_net_ofi_rdma_ep_t &>(ep), device,
 					  rail_id, cq_entry, req,
-					  comp_flags & FI_REMOTE_CQ_DATA);
+					  comp_flags & FI_REMOTE_CQ_DATA, src_addr);
 
 	} else if (comp_flags & (FI_SEND | FI_WRITE | FI_READ)) {
 		/* All other completion types dispatch to a single virtual
@@ -1263,8 +1369,18 @@ int nccl_net_ofi_rdma_context::handle_cq_entry(nccl_net_ofi_ep_t &ep,
 }
 
 
+int nccl_net_ofi_rdma_context::handle_cq_entry(nccl_net_ofi_ep_t &ep,
+					      struct fi_cq_entry *cq_entry,
+					      uint16_t rail_id)
+	REQUIRES(ep.ep_lock)
+{
+	return handle_cq_entry_with_src(ep, cq_entry, FI_ADDR_NOTAVAIL, rail_id);
+}
+
+
 static inline int rdma_process_completions(nccl_net_ofi_rdma_ep_t &ep,
 					   struct fi_cq_data_entry *cq_entry,
+					   fi_addr_t *src_addrs,
 					   uint64_t num_cqes,
 					   nccl_net_ofi_rdma_device_t *device,
 					   uint16_t rail_id)
@@ -1295,9 +1411,9 @@ static inline int rdma_process_completions(nccl_net_ofi_rdma_ep_t &ep,
 		nccl_net_ofi_context *ctx = cpp_container_of(op_ctx,
 							     &nccl_net_ofi_context::ofi_ctx);
 
-		ret = ctx->handle_cq_entry(ep,
+		ret = ctx->handle_cq_entry_with_src(ep,
 					   reinterpret_cast<struct fi_cq_entry *>(&cq_entry[comp_idx]),
-					   rail_id);
+					   src_addrs[comp_idx], rail_id);
 		if (ret != 0) {
 			NCCL_OFI_WARN("Context progress failed: %d", ret);
 			return ret;
@@ -1475,13 +1591,15 @@ static ssize_t ofi_process_cq_rail(nccl_net_ofi_rdma_ep_t &ep, nccl_net_ofi_rdma
 	REQUIRES(ep.ep_lock)
 {
 	struct fi_cq_data_entry cqe_buffers[cq_read_count];
+	fi_addr_t cqe_src_addrs[cq_read_count];
 	ssize_t rc = 0;
 	int ret = 0;
 
 	/* Receive completions for the given endpoint */
-	rc = fi_cq_read(rail->cq.get(), cqe_buffers, cq_read_count);
+	rc = fi_cq_readfrom(rail->cq.get(), cqe_buffers, cq_read_count, cqe_src_addrs);
 	if (rc > 0) {
-		ret = rdma_process_completions(ep, cqe_buffers, rc, device, rail->rail_id);
+		ret = rdma_process_completions(ep, cqe_buffers, cqe_src_addrs, rc, device,
+					       rail->rail_id);
 		if (OFI_UNLIKELY(ret != 0)) {
 			return static_cast<ssize_t>(ret);
 		}
@@ -1964,14 +2082,16 @@ static int init_send_comm_rails(nccl_net_ofi_rdma_send_comm *s_comm,
 
 		comm_rail->local_ep = ep_rail->ofi_ep.get();
 
-		/* Insert remote EP address to AV */
-		ret = fi_av_insert(ep_rail->av.get(), (void *)remote_rdma_ep_name->ep_name, 1,
-				   &comm_rail->remote_addr, 0, NULL);
-		if (OFI_UNLIKELY(ret != 1)) {
+		/* Insert remote EP address to AV. Validate the wire length and
+		 * reuse the canonical mapping for this rail. */
+		ret = ep_rail->av_insert(remote_rdma_ep_name->ep_name,
+					 remote_rdma_ep_name->ep_name_len,
+					 &comm_rail->remote_addr);
+		if (OFI_UNLIKELY(ret != 0)) {
 			NCCL_OFI_WARN("Unable to insert remote address into address vector "
 				      "for device %d. RC: %s",
 				      dev_id, fi_strerror(-ret));
-			return -EINVAL;
+			return ret;
 		}
 	}
 
@@ -1982,14 +2102,16 @@ static int init_send_comm_rails(nccl_net_ofi_rdma_send_comm *s_comm,
 
 		comm_rail->local_ep = ep_rail->ofi_ep.get();
 
-		/* Insert remote EP address to AV */
-		ret = fi_av_insert(ep_rail->av.get(), (void *)remote_rdma_ep_name->ep_name, 1,
-				   &comm_rail->remote_addr, 0, NULL);
-		if (OFI_UNLIKELY(ret != 1)) {
+		/* Insert remote EP address to AV. Validate the wire length and
+		 * reuse the canonical mapping for this rail. */
+		ret = ep_rail->av_insert(remote_rdma_ep_name->ep_name,
+					 remote_rdma_ep_name->ep_name_len,
+					 &comm_rail->remote_addr);
+		if (OFI_UNLIKELY(ret != 0)) {
 			NCCL_OFI_WARN("Unable to insert remote address into address vector "
 				      "for device %d. RC: %s",
 				      dev_id, fi_strerror(-ret));
-			return -EINVAL;
+			return ret;
 		}
 	}
 
@@ -2063,6 +2185,7 @@ static int finish_connect(nccl_net_ofi_rdma_send_comm *s_comm)
 	s_comm->remote_comm_id = conn_resp->comm_id;
 
 	/* Initialize rails `1...num_rails-1' */
+	s_comm->peer_addresses_valid = false;
 	ret = init_send_comm_rails(s_comm, ep, dev_id,
 				   conn_resp->ep_names,
 				   conn_resp->num_rails,
@@ -2072,7 +2195,11 @@ static int finish_connect(nccl_net_ofi_rdma_send_comm *s_comm)
 		return ret;
 	}
 
-	return ret;
+	/* All peer addresses are now installed and authenticated CLOSE
+	 * source comparison is valid for this communicator. */
+	s_comm->peer_addresses_valid = true;
+
+	return 0;
 }
 
 static inline uint64_t* get_flush_buffer_for_rail(void *ptr, uint16_t rail_id){
@@ -4009,7 +4136,9 @@ static inline int recv_comm_insert_send_close_req(nccl_net_ofi_rdma_recv_comm *r
  *          0 if the recv comm is not ready to be destroyed
  *          negative errno code on error
  */
-static inline int progress_closing_recv_comm(nccl_net_ofi_rdma_recv_comm *r_comm)
+static inline int progress_closing_recv_comm(
+		nccl_net_ofi_rdma_recv_comm *r_comm, bool block_for_close,
+		std::chrono::steady_clock::time_point deadline)
 {
 	nccl_net_ofi_rdma_ep_t *ep = (nccl_net_ofi_rdma_ep_t *)
 		r_comm->ep.get();
@@ -4024,7 +4153,14 @@ static inline int progress_closing_recv_comm(nccl_net_ofi_rdma_recv_comm *r_comm
 		return COMM_READY_TO_DESTROY;
 	}
 
-	int ret = ep->ofi_process_cq();
+	/* A blocking last-communicator close must return to the deadline check even
+	 * under a continuous completion stream. Non-blocking closes make one bounded
+	 * pass per rail per communicator. */
+	auto done_check = [block_for_close, deadline]() -> bool {
+		return !block_for_close ||
+		       std::chrono::steady_clock::now() >= deadline;
+	};
+	int ret = ep->ofi_process_cq(done_check);
 	if (ret < 0) {
 		return ret;
 	}
@@ -4098,7 +4234,8 @@ static inline int progress_closing_recv_comm(nccl_net_ofi_rdma_recv_comm *r_comm
  * Note: caller must own the comm_cleanup_list_lock when calling
  * this function
  */
-static int recv_comm_process_all_finalizing(void)
+static int recv_comm_process_all_finalizing(
+		bool block_for_close, std::chrono::steady_clock::time_point deadline)
 {
 	int ret = 0;
 
@@ -4106,7 +4243,13 @@ static int recv_comm_process_all_finalizing(void)
 
 		nccl_net_ofi_rdma_recv_comm *r_comm = *it;
 
-		ret = progress_closing_recv_comm(r_comm);
+		/* Once the close deadline expires, return to comm_close_handler() so it
+		 * can abort and drain. Do not start another communicator's CQ pass. */
+		if (block_for_close && std::chrono::steady_clock::now() >= deadline) {
+			break;
+		}
+
+		ret = progress_closing_recv_comm(r_comm, block_for_close, deadline);
 		if (ret < 0) {
 			goto exit;
 		}
@@ -4185,7 +4328,9 @@ static int send_comm_destroy(nccl_net_ofi_rdma_send_comm *s_comm)
  *          0 if the send comm is not ready to be destroyed
  *          negative errno code on error
  */
-static inline int progress_closing_send_comm(nccl_net_ofi_rdma_send_comm *s_comm)
+static inline int progress_closing_send_comm(
+		nccl_net_ofi_rdma_send_comm *s_comm, bool block_for_close,
+		std::chrono::steady_clock::time_point deadline)
 {
 	/* If close message is not enabled, do not wait for the close message;
 	   destroy the communicator immediately */
@@ -4206,7 +4351,11 @@ static inline int progress_closing_send_comm(nccl_net_ofi_rdma_send_comm *s_comm
 		return COMM_READY_TO_DESTROY;
 	}
 
-	int ret = ep->ofi_process_cq();
+	auto done_check = [block_for_close, deadline]() -> bool {
+		return !block_for_close ||
+		       std::chrono::steady_clock::now() >= deadline;
+	};
+	int ret = ep->ofi_process_cq(done_check);
 	if (ret < 0) {
 		return ret;
 	}
@@ -4224,7 +4373,7 @@ static inline int progress_closing_send_comm(nccl_net_ofi_rdma_send_comm *s_comm
 	 *    message.
 	 */
 	bool ready_to_destroy = ((s_comm->received_close_message) ?
-				 (s_comm->n_ctrl_received == s_comm->n_ctrl_expected) :
+				 (s_comm->n_ctrl_received >= s_comm->n_ctrl_expected) :
 				 (s_comm->n_ctrl_received == 0));
 
 	return ready_to_destroy ? COMM_READY_TO_DESTROY : 0;
@@ -4241,7 +4390,8 @@ static inline int progress_closing_send_comm(nccl_net_ofi_rdma_send_comm *s_comm
  * Note: caller must own the comm_cleanup_list_lock when calling
  * this function
  */
-static int send_comm_process_all_finalizing(void)
+static int send_comm_process_all_finalizing(
+		bool block_for_close, std::chrono::steady_clock::time_point deadline)
 {
 	int ret = 0;
 
@@ -4249,7 +4399,11 @@ static int send_comm_process_all_finalizing(void)
 
 		nccl_net_ofi_rdma_send_comm *s_comm = *it;
 
-		ret = progress_closing_send_comm(s_comm);
+		if (block_for_close && std::chrono::steady_clock::now() >= deadline) {
+			break;
+		}
+
+		ret = progress_closing_send_comm(s_comm, block_for_close, deadline);
 		if (ret < 0) {
 			goto exit;
 		}
@@ -4272,6 +4426,72 @@ exit:
 }
 
 /**
+ * Abort endpoints whose close handshake did not complete by the deadline and
+ * drain their communicators from the cleanup lists.
+ *
+ * Caller must own comm_cleanup_list_lock and must not hold any endpoint lock.
+ */
+static int abort_and_drain_close_comms(void)
+{
+	NCCL_OFI_WARN("Timed out waiting for RDMA close handshake; "
+		      "aborting pending endpoints and draining cleanup");
+
+	std::vector<nccl_net_ofi_rdma_ep_t *> endpoints;
+	for (auto *s_comm : *s_comm_cleanup_list) {
+		auto *ep = static_cast<nccl_net_ofi_rdma_ep_t *>(s_comm->ep.get());
+		if (ep != nullptr &&
+		    std::find(endpoints.begin(), endpoints.end(), ep) == endpoints.end()) {
+			endpoints.push_back(ep);
+		}
+	}
+	for (auto *r_comm : *r_comm_cleanup_list) {
+		auto *ep = static_cast<nccl_net_ofi_rdma_ep_t *>(r_comm->ep.get());
+		if (ep != nullptr &&
+		    std::find(endpoints.begin(), endpoints.end(), ep) == endpoints.end()) {
+			endpoints.push_back(ep);
+		}
+	}
+
+	/* rdma_endpoint_abort() takes ep_lock internally. Do not call it while
+	 * holding any endpoint lock. */
+	for (auto *ep : endpoints) {
+		ep->rdma_endpoint_abort();
+	}
+
+	/* Aborted endpoints take the existing inactive-endpoint cleanup paths.
+	 * Keep draining even if one destroy reports an error, then return the
+	 * timeout to the caller. */
+	int cleanup_ret = 0;
+	while (!s_comm_cleanup_list->empty() || !r_comm_cleanup_list->empty()) {
+		size_t before = s_comm_cleanup_list->size() +
+			r_comm_cleanup_list->size();
+		int ret;
+
+		ret = recv_comm_process_all_finalizing(false, {});
+		if (ret != 0) {
+			cleanup_ret = ret;
+		}
+		ret = send_comm_process_all_finalizing(false, {});
+		if (ret != 0) {
+			cleanup_ret = ret;
+		}
+
+		size_t after = s_comm_cleanup_list->size() +
+			r_comm_cleanup_list->size();
+		if (after == before) {
+			NCCL_OFI_WARN("Cleanup made no progress after close timeout");
+			break;
+		}
+	}
+
+	if (cleanup_ret != 0) {
+		NCCL_OFI_WARN("Cleanup after close timeout returned %d", cleanup_ret);
+	}
+
+	return -ETIMEDOUT;
+}
+
+/**
  * To be called on every send or recv comm close. Processes all pending
  * comms, and blocks for completion on the last comm close
  *
@@ -4281,24 +4501,56 @@ exit:
 static int comm_close_handler(void)
 {
 	int ret = 0;
+	const bool blocking = (num_open_comms == 0);
+	std::chrono::steady_clock::time_point deadline;
+
+	if (blocking) {
+		int timeout_ms = ofi_nccl_close_timeout_ms();
+		if (OFI_UNLIKELY(timeout_ms <= 0)) {
+			NCCL_OFI_WARN("OFI_NCCL_CLOSE_TIMEOUT_MS must be positive; using %d ms",
+				      NCCL_OFI_DEFAULT_CLOSE_TIMEOUT_MS);
+			timeout_ms = NCCL_OFI_DEFAULT_CLOSE_TIMEOUT_MS;
+		}
+		deadline = std::chrono::steady_clock::now() +
+			   std::chrono::milliseconds(timeout_ms);
+	}
 
 	while (!(s_comm_cleanup_list->empty()) ||
 	       !(r_comm_cleanup_list->empty())) {
 
-		ret = recv_comm_process_all_finalizing();
+		ret = recv_comm_process_all_finalizing(blocking, deadline);
 		if (ret != 0) {
 			return ret;
 		}
 
-		ret = send_comm_process_all_finalizing();
+		/* Bound close-time CQ work even when completions are always
+		 * available. Check the deadline between communicator types so a
+		 * flood cannot postpone the abort and cleanup below. */
+		if (blocking && std::chrono::steady_clock::now() >= deadline) {
+			return abort_and_drain_close_comms();
+		}
+
+		ret = send_comm_process_all_finalizing(blocking, deadline);
 		if (ret != 0) {
 			return ret;
 		}
 
 		/* This function is only blocking on last comm close */
-		if (num_open_comms > 0) {
+		if (!blocking) {
 			break;
 		}
+
+		if (s_comm_cleanup_list->empty() &&
+		    r_comm_cleanup_list->empty()) {
+			break;
+		}
+
+		if (std::chrono::steady_clock::now() >= deadline) {
+			return abort_and_drain_close_comms();
+		}
+
+		/* Avoid a busy spin while waiting for the final close handshake. */
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
 	}
 
 	return ret;
@@ -4837,9 +5089,6 @@ static nccl_net_ofi_rdma_recv_comm *prepare_recv_comm(nccl_net_ofi_rdma_domain_t
 
 	ep = (nccl_net_ofi_rdma_ep_t *)r_comm->ep.get();
 
-	/* Add ourselves to ep's lookup array */
-	device->rdma_device_set_comm(r_comm->local_comm_id, r_comm);
-
 	/* Allocate array of control communicator rails */
 	r_comm->num_control_rails = num_control_rails;
 
@@ -4851,19 +5100,21 @@ static nccl_net_ofi_rdma_recv_comm *prepare_recv_comm(nccl_net_ofi_rdma_domain_t
 
 		comm_rail->local_ep = rail->ofi_ep.get();
 
-		/* Insert remote EP address to AV */
-		ret = fi_av_insert(rail->av.get(), (void *)remote_ep_name->ep_name, 1,
-				   &comm_rail->remote_addr, 0, NULL);
-		if (OFI_UNLIKELY(ret != 1)) {
+		/* Insert remote EP address to AV. Validate the wire length and
+		 * reuse the canonical mapping for this rail. */
+		ret = rail->av_insert(remote_ep_name->ep_name,
+				      remote_ep_name->ep_name_len,
+				      &comm_rail->remote_addr);
+		if (OFI_UNLIKELY(ret != 0)) {
 			NCCL_OFI_WARN("Unable to insert remote address into address vector "
 				      "for device %d. RC: %s",
 				      dev_id, fi_strerror(-ret));
 			goto error;
 		}
 
-		ret = fi_av_insert(rail->av.get(), (void *)rail->local_ep_name, 1,
-				   &comm_rail->local_addr, 0, NULL);
-		if (OFI_UNLIKELY(ret != 1)) {
+		ret = rail->av_insert(rail->local_ep_name, rail->local_ep_name_len,
+				      &comm_rail->local_addr);
+		if (OFI_UNLIKELY(ret != 0)) {
 			NCCL_OFI_WARN("Unable to insert local address into address vector "
 				      "for device %d. RC: %s",
 				      dev_id, fi_strerror(-ret));
@@ -4882,19 +5133,21 @@ static nccl_net_ofi_rdma_recv_comm *prepare_recv_comm(nccl_net_ofi_rdma_domain_t
 
 		comm_rail->local_ep = rail->ofi_ep.get();
 
-		/* Insert remote EP address to AV */
-		ret = fi_av_insert(rail->av.get(), (void *)remote_ep_name->ep_name, 1,
-				   &comm_rail->remote_addr, 0, NULL);
-		if (OFI_UNLIKELY(ret != 1)) {
+		/* Insert remote EP address to AV. Validate the wire length and
+		 * reuse the canonical mapping for this rail. */
+		ret = rail->av_insert(remote_ep_name->ep_name,
+				      remote_ep_name->ep_name_len,
+				      &comm_rail->remote_addr);
+		if (OFI_UNLIKELY(ret != 0)) {
 			NCCL_OFI_WARN("Unable to insert remote address into address vector "
 				      "for device %d. RC: %s",
 				      dev_id, fi_strerror(-ret));
 			goto error;
 		}
 
-		ret = fi_av_insert(rail->av.get(), (void *)rail->local_ep_name, 1,
-				   &comm_rail->local_addr, 0, NULL);
-		if (OFI_UNLIKELY(ret != 1)) {
+		ret = rail->av_insert(rail->local_ep_name, rail->local_ep_name_len,
+				      &comm_rail->local_addr);
+		if (OFI_UNLIKELY(ret != 0)) {
 			NCCL_OFI_WARN("Unable to insert local address into address vector "
 				      "for device %d. RC: %s",
 				      dev_id, fi_strerror(-ret));
@@ -4917,8 +5170,7 @@ static nccl_net_ofi_rdma_recv_comm *prepare_recv_comm(nccl_net_ofi_rdma_domain_t
 						       NCCL_OFI_RDMA_MSG_SEQ_NUM_START);
 	} catch (const std::exception &e) {
 		NCCL_OFI_WARN("Failed to allocate and initialize message buffer: %s", e.what());
-		delete r_comm;
-		return NULL;
+		goto error;
 	}
 
 	/* Allocate a freelist registration context for ctrl_buff_fl and flush_buff_fl.
@@ -4956,13 +5208,32 @@ static nccl_net_ofi_rdma_recv_comm *prepare_recv_comm(nccl_net_ofi_rdma_domain_t
 	}
 #endif
 
+	/* Publish the communicator only after all failure-prone setup is complete,
+	 * so an error cannot leave a dangling device-table entry. */
+	device->rdma_device_set_comm(r_comm->local_comm_id, r_comm);
 	return r_comm;
 
  error:
 
 	if (r_comm) {
-		/* TODO: free endpoint-per-comm ep if we created one above
-		   This should all really just be "recv_comm_destroy()" */
+		/* Clear any published device-table entry before freeing the
+		 * communicator so a later ID-targeted packet cannot resolve it. */
+		if (COMM_ID_INVALID != r_comm->local_comm_id &&
+		    device->rdma_device_get_comm(r_comm->local_comm_id) == r_comm) {
+			device->rdma_device_set_comm(r_comm->local_comm_id, NULL);
+		}
+		/* Release resources that may have been acquired before the failure,
+		 * including the control-mailbox MR registered above. */
+		if (r_comm->ctrl_mr_handle) {
+			domain->dereg_mr(r_comm->ctrl_mr_handle);
+			r_comm->ctrl_mr_handle = nullptr;
+		}
+		delete r_comm->ctrl_buff_fl;
+		r_comm->ctrl_buff_fl = nullptr;
+		delete r_comm->flush_buff_fl;
+		r_comm->flush_buff_fl = nullptr;
+		delete r_comm->comm_buff_regmr_ctx;
+		r_comm->comm_buff_regmr_ctx = nullptr;
 		if (r_comm->nccl_ofi_reqs_fl)
 			delete r_comm->nccl_ofi_reqs_fl;
 		if (r_comm->msgbuff)
@@ -5983,6 +6254,7 @@ nccl_net_ofi_rdma_send_comm::nccl_net_ofi_rdma_send_comm()
 	num_rails = 0;
 	num_control_rails = 0;
 	received_close_message = false;
+	peer_addresses_valid = false;
 	n_ctrl_received = 0;
 	n_ctrl_expected = 0;
 	comm_active = false;
@@ -6001,6 +6273,64 @@ nccl_net_ofi_rdma_send_comm::nccl_net_ofi_rdma_send_comm()
 		throw std::runtime_error("Unable to allocate send communicator control mailbox");
 	}
 	memset(ctrl_mailbox, 0, ctrl_mailbox_size);
+}
+
+
+int nccl_net_ofi_rdma_send_comm::accept_close_message(
+	const nccl_net_ofi_rdma_close_msg_t *close_msg,
+	uint16_t rail_id, fi_addr_t src_addr,
+	bool close_enabled, bool source_auth_active)
+{
+	/* Locally-disabled CLOSE is always dropped without touching state. */
+	if (!close_enabled) {
+		return -EACCES;
+	}
+
+	/* Never run the close protocol without source authentication. */
+	if (!source_auth_active) {
+		return -EOPNOTSUPP;
+	}
+
+	if (OFI_UNLIKELY(close_msg == nullptr || !peer_addresses_valid)) {
+		return -EAGAIN;
+	}
+
+	/* CLOSE is sent only on control rail 0. */
+	if (OFI_UNLIKELY(rail_id != 0 || num_control_rails < 1)) {
+		return -EINVAL;
+	}
+
+	fi_addr_t expected_addr = control_rails[0].remote_addr;
+	if (OFI_UNLIKELY(src_addr == FI_ADDR_NOTAVAIL ||
+			 expected_addr == FI_ADDR_NOTAVAIL)) {
+		return -EACCES;
+	}
+
+	if (OFI_UNLIKELY(src_addr != expected_addr)) {
+		return -EACCES;
+	}
+
+	/* There is no CLOSE retransmission/retry protocol. */
+	if (OFI_UNLIKELY(received_close_message)) {
+		return -EALREADY;
+	}
+
+	/* The lower bound must precede the unsigned subtraction. */
+	if (OFI_UNLIKELY(close_msg->ctrl_counter < n_ctrl_received)) {
+		return -EINVAL;
+	}
+
+	/* Delivered-but-not-yet-consumed control messages are bounded by the
+	 * receive flow-control window of NCCL_OFI_MAX_REQUESTS. */
+	if (OFI_UNLIKELY(close_msg->ctrl_counter - n_ctrl_received >
+			 NCCL_OFI_MAX_REQUESTS)) {
+		return -EINVAL;
+	}
+
+	received_close_message = true;
+	n_ctrl_expected = close_msg->ctrl_counter;
+
+	return 0;
 }
 
 
@@ -6453,11 +6783,13 @@ void nccl_net_ofi_rdma_ep_t::release_rdma_ep_resources(int dev_id)
 	for (uint16_t rail_id = 0; rail_id != this->num_control_rails; ++rail_id) {
 		rail = this->rdma_endpoint_get_control_rail(rail_id);
 		nccl_ofi_ofiutils_ep_release(rail->ofi_ep, rail->av, dev_id);
+		rail->av_addr_cache.clear();
 	}
 
 	for (uint16_t rail_id = 0; rail_id != this->num_rails; ++rail_id) {
 		rail = this->rdma_endpoint_get_rail(rail_id);
 		nccl_ofi_ofiutils_ep_release(rail->ofi_ep, rail->av, dev_id);
+		rail->av_addr_cache.clear();
 	}
 }
 
@@ -6519,6 +6851,7 @@ int nccl_net_ofi_rdma_ep_t::ep_rail_init(int dev_id, uint16_t rail_id,
 		return av_result.error_code;
 	}
 	ep_rail->av = std::move(av_result.resource);
+	ep_rail->av_addr_cache.clear();
 
 	auto ep_result = nccl_ofi_ofiutils_ep_create(rail_info.get(), domain_rail->domain,
 						     ep_rail->av, cq_rail->cq);
@@ -6775,6 +7108,10 @@ nccl_net_ofi_rdma_ep_t::nccl_net_ofi_rdma_ep_t(std::shared_ptr<nccl_net_ofi_rdma
 
 	/* Zero-initialize the rails and control_rails array elements
 	 * via the = {} initializers on the member declarations. */
+
+	/* FI_SOURCE is requested and validated during plugin initialization
+	 * whenever the CLOSE protocol is enabled. */
+	this->source_auth_active = !ofi_nccl_disable_close_message();
 
 	this->ctrl_rx_buff_size = rdma_ctrl_rx_buff_size;
 	this->eager_send_size = rdma_eager_send_size(device);
@@ -7099,6 +7436,12 @@ static void get_hints(struct fi_info *hints)
 	 * the NCCL level.  */
 	hints->caps |= FI_LOCAL_COMM | FI_REMOTE_COMM;
 
+	/* CLOSE source authentication requires completion source addresses.
+	 * Keep wildcard posting; FI_DIRECTED_RECV is intentionally not requested. */
+	if (!ofi_nccl_disable_close_message()) {
+		hints->caps |= FI_SOURCE;
+	}
+
 	hints->mode = FI_CONTEXT | FI_CONTEXT2;
 
 	hints->ep_attr->type = FI_EP_RDM;
@@ -7377,13 +7720,38 @@ int nccl_net_ofi_rdma_init(const char *provider_filter,
 			       "Using Libfabric 1.18 API, with GPUDirect RDMA support");
 		support_gdr = GDR_UNKNOWN;
 	} else if (ret == -FI_ENODATA) {
-		NCCL_OFI_INFO(NCCL_INIT | NCCL_NET, "No eligible providers were found");
+		if (!ofi_nccl_disable_close_message()) {
+			NCCL_OFI_WARN("No eligible providers support FI_SOURCE, which is "
+				      "required when OFI_NCCL_DISABLE_CLOSE_MESSAGE=0");
+		} else {
+			NCCL_OFI_INFO(NCCL_INIT | NCCL_NET, "No eligible providers were found");
+		}
 		return ret;
 	} else {
 		NCCL_OFI_WARN("OFI fi_getinfo() call failed: %s", fi_strerror(ret));
 		return ret;
 	}
 	fi_freeinfo(hints);
+
+	if (!ofi_nccl_disable_close_message()) {
+		for (struct fi_info *info = provider_list; info != nullptr; info = info->next) {
+			if (OFI_UNLIKELY((info->caps & FI_SOURCE) == 0)) {
+				NCCL_OFI_WARN("Provider %s does not support FI_SOURCE, required "
+					      "when OFI_NCCL_DISABLE_CLOSE_MESSAGE=0",
+					      info->fabric_attr && info->fabric_attr->name ?
+					      info->fabric_attr->name : "unknown");
+				return -ENOTSUP;
+			}
+
+			const char *fabric_name = info->fabric_attr ?
+				info->fabric_attr->name : nullptr;
+			if (fabric_name != nullptr && strcmp(fabric_name, "efa-direct") == 0) {
+				NCCL_OFI_WARN("CLOSE protocol is not supported on efa-direct; "
+					      "use EFA SRD or set OFI_NCCL_DISABLE_CLOSE_MESSAGE=1");
+				return -ENOTSUP;
+			}
+		}
+	}
 
 	ret = nccl_net_ofi_query_provider_capabilities(provider_list, num_providers);
 	if (ret != 0) {
