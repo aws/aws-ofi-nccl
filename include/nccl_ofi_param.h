@@ -331,6 +331,14 @@ OFI_NCCL_PARAM(bool, early_completion, "EARLY_COMPLETION", true);
 OFI_NCCL_PARAM(bool, disable_close_message, "DISABLE_CLOSE_MESSAGE", true);
 
 /*
+ * Maximum time to wait for the blocking last-communicator close handshake.
+ * Non-positive values fall back to the default so a close always remains
+ * bounded.
+ */
+#define NCCL_OFI_DEFAULT_CLOSE_TIMEOUT_MS (5000)
+OFI_NCCL_PARAM(int, close_timeout_ms, "CLOSE_TIMEOUT_MS", NCCL_OFI_DEFAULT_CLOSE_TIMEOUT_MS);
+
+/*
  * Decides whether or not we should skip nics that do not have accelerators
  * at the same PCI level.
  */

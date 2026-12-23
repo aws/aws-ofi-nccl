@@ -174,6 +174,23 @@ public:
 	virtual int handle_cq_entry(struct fi_cq_entry *cq_entry, uint16_t rail_id) = 0;
 
 	/**
+	 * Source-aware callback invoked for RDMA receive completions.
+	 *
+	 * Transports which do not consume source addresses retain the default
+	 * forwarding behavior. The source is only meaningful for receives, and
+	 * may be FI_ADDR_NOTAVAIL when the provider cannot map it.
+	 *
+	 * @param cq_entry: cq entry from Libfabric
+	 * @param src_addr: source address returned by fi_cq_readfrom()
+	 * @param rail_id: the rail on which the cq entry arrived
+	 */
+	virtual int handle_cq_entry_with_src(struct fi_cq_entry *cq_entry,
+					     fi_addr_t src_addr, uint16_t rail_id)
+	{
+		return handle_cq_entry(cq_entry, rail_id);
+	}
+
+	/**
 	 * Callback to be invoked upon completion-with-error of the request
 	 *
 	 * @param cq: Libfabric completion queue
