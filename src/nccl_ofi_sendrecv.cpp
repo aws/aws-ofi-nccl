@@ -990,9 +990,13 @@ int nccl_net_ofi_sendrecv_recv_comm::recv(int n, void **buffers,
 		 * receives aka props->maxRecvs > 1.
 		 */
 
-		/* Try posting buffer to local EP */
+		/*
+		 * Try posting buffer to local EP. Only accept messages from
+		 * the connected peer (FI_DIRECTED_RECV).
+		 */
 		rc = fi_trecv(this->local_ep, buffers[recv_n], sizes[recv_n],
-			      desc, FI_ADDR_UNSPEC, this->tag, 0, sendrecv_req_get_ofi_context(req));
+			      desc, this->remote_ep, this->tag, 0,
+			      sendrecv_req_get_ofi_context(req));
 		if (rc == -FI_EAGAIN) {
 			/* Return NULL request */
 			*base_req = NULL;
@@ -2226,7 +2230,7 @@ nccl_net_ofi_sendrecv_device_t::nccl_net_ofi_sendrecv_device_t(nccl_net_ofi_plug
 
 static void sendrecv_get_hints(struct fi_info *hints, int req_gdr)
 {
-	hints->caps = FI_LOCAL_COMM | FI_REMOTE_COMM | FI_TAGGED | FI_MSG;
+	hints->caps = FI_LOCAL_COMM | FI_REMOTE_COMM | FI_TAGGED | FI_MSG | FI_DIRECTED_RECV;
 	hints->domain_attr->mr_mode = FI_MR_LOCAL | FI_MR_ENDPOINT;
 	hints->domain_attr->mr_key_size = (size_t) ofi_nccl_mr_key_size();
 
