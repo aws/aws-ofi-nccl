@@ -4,6 +4,7 @@ nccl_message_transfer
 reuse_listen_comm
 ring
 rma
+gin_iflush_overlap
 rma_duplicate_mr
 rma_multiseg_signal
 grouped_recv

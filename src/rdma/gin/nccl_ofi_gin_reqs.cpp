@@ -366,9 +366,24 @@ int nccl_net_ofi_gin_read_req_t::handle_cq_entry(struct fi_cq_entry * /*cq_entry
 		*pending_flag = false;
 	}
 
+	if (flush_owner != nullptr) {
+		flush_owner->release_ref();
+	}
+
 	resources.return_req_to_pool(this);
 
 	return 0;
+}
+
+void nccl_net_ofi_gin_read_req_t::handle_error_completion()
+{
+	/* Only iflush reads are released here: the failed read no longer
+	   writes into the flush's slot block. iget reads keep their existing
+	   behavior. */
+	if (flush_owner != nullptr) {
+		flush_owner->release_ref();
+		resources.return_req_to_pool(this);
+	}
 }
 
 int nccl_ofi_gin_iget_req::test(int *done)
@@ -391,13 +406,14 @@ int nccl_ofi_gin_iflush_req::test(int *done)
 {
 	*done = 0;
 
-	/* Poll host buffer for sentinel value — avoids waiting for CQ entries.
-	   The fi_read copies the sentinel from GPU into each per-rail slot;
-	   once visible here, all prior operations on that rail are fenced. */
+	/* Poll this request's own slot block for the sentinel.
+	   The fi_read copies the sentinel from GPU into each
+	   per-rail slot; once visible here, all prior operations on that rail
+	   are fenced. */
 	for (uint16_t rail_id = 0; rail_id < num_rails; rail_id++) {
 		auto *slot = reinterpret_cast<volatile uint64_t *>(
-			static_cast<uint8_t *>(host_buff) +
-			(NCCL_OFI_DEFAULT_CPU_CACHE_LINE_SIZE * rail_id));
+			static_cast<uint8_t *>(flush_elem->ptr) +
+			(NCCL_OFI_GIN_FLUSH_SLOT_SIZE * rail_id));
 		if (READ_ONCE(*slot) != NCCL_OFI_GIN_FLUSH_SENTINEL_VAL) {
 			return 0;
 		}
@@ -406,6 +422,21 @@ int nccl_ofi_gin_iflush_req::test(int *done)
 	*done = 1;
 	auto &gin_ep = resources.get_ep();
 	std::lock_guard scoped_ep_lock(gin_ep.ep_lock);
-	resources.return_req_to_pool(this);
+	/* The sentinel is visible, but the reads' CQ entries may not have
+	   been processed yet. Drop the owner's reference; the block and
+	   request are released once the reads' references are dropped too. */
+	release_ref();
 	return 0;
+}
+
+void nccl_ofi_gin_iflush_req::release_ref(uint16_t count)
+{
+	assert(ref_cnt >= count);
+	ref_cnt -= count;
+	if (ref_cnt > 0) {
+		return;
+	}
+	/* No read can write into the block anymore, so it is safe to reuse */
+	resources.get_flush_buff_fl()->entry_free(flush_elem);
+	resources.return_req_to_pool(this);
 }
