@@ -296,32 +296,50 @@ private:
 
 #define NCCL_OFI_GIN_FLUSH_SENTINEL_VAL (0xdeadbeefdeadbeefULL)
 
+/* Size of one per-rail flush slot, and the length of each iflush loopback
+   fi_read. */
+#define NCCL_OFI_GIN_FLUSH_SLOT_SIZE (NCCL_OFI_DEFAULT_CPU_CACHE_LINE_SIZE)
+static_assert(NCCL_OFI_GIN_FLUSH_SLOT_SIZE >= sizeof(uint64_t),
+	      "flush slot must hold the 8-byte sentinel");
+
 /**
  * Flush request that uses sentinel-based polling to detect completion.
  *
- * Instead of waiting for CQ completions, test() polls the host flush buffer
- * for the sentinel value. The fi_read copies the sentinel from the GPU buffer
- * into the host buffer; once visible, all prior operations are fenced.
- * Sub-requests still self-return to pool via their CQ completion handler.
+ * Instead of waiting for CQ completions, test() polls this request's own
+ * host slot block for the sentinel value. The fi_read copies the sentinel
+ * from the GPU buffer into the slot; once visible, all prior operations are
+ * fenced. Sub-requests still self-return to pool via their CQ completion
+ * handler.
  *
- * Only one iflush may be outstanding per resources instance at a time (the
- * host flush buffer is shared). NCCL guarantees this by polling to completion.
+ * Each iflush owns a separate slot block from the resources' flush buffer
+ * freelist, so any number of iflushes may be outstanding at once, on the
+ * same or different comms, without sharing completion state.
  */
 class nccl_ofi_gin_iflush_req : public nccl_net_ofi_gin_base_req {
 public:
 	nccl_ofi_gin_iflush_req(nccl_ofi_gin_resources &resources_arg,
-				void *host_buff_arg, uint16_t num_rails_arg)
-	    : resources(resources_arg), host_buff(host_buff_arg),
-	      num_rails(num_rails_arg)
+				nccl_ofi_freelist::fl_entry *flush_elem_arg,
+				uint16_t num_rails_arg)
+	    : resources(resources_arg), flush_elem(flush_elem_arg),
+	      num_rails(num_rails_arg), ref_cnt(static_cast<uint16_t>(1 + num_rails_arg))
 	{
 	}
 
 	int test(int *done) override;
 
+	/* Drop count references. The slot block and request are released when
+	   the last one is dropped; this object must not be used after the
+	   call that drops it. Caller must hold ep_lock. */
+	void release_ref(uint16_t count = 1);
+
 private:
 	nccl_ofi_gin_resources &resources;
-	void *host_buff;
+	nccl_ofi_freelist::fl_entry *flush_elem;
 	uint16_t num_rails;
+	/* One reference for the owner (dropped when test() reports done or
+	   iflush() fails) and one per rail's read into flush_elem (dropped
+	   when its CQ entry is processed, or when it is never posted) */
+	uint16_t ref_cnt;
 };
 
 /**
@@ -456,7 +474,13 @@ public:
 	int handle_cq_entry(struct fi_cq_entry *cq_entry_base, fi_addr_t src_addr,
 			    uint16_t rail_id) override;
 
+	void handle_error_completion() override;
+
 	bool *pending_flag = nullptr;
+
+	/* Set for iflush reads: the flush whose slot block this read writes
+	   into, notified when the read's CQ entry is processed */
+	nccl_ofi_gin_iflush_req *flush_owner = nullptr;
 
 private:
 	nccl_ofi_gin_resources &resources;

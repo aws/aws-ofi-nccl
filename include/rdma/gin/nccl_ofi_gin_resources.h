@@ -308,19 +308,14 @@ public:
 		return ack_send_fl.get();
 	}
 
-	void *get_flush_buff() const
+	nccl_ofi_freelist *get_flush_buff_fl()
 	{
-		return flush_buff;
+		return flush_buff_fl.get();
 	}
 
 	void *get_flush_buff_gpu() const
 	{
 		return flush_buff_gpu;
-	}
-
-	nccl_ofi_gin_mr_handle_t *get_flush_buff_mr_handle() const
-	{
-		return flush_buff_mr_handle;
 	}
 
 	nccl_ofi_gin_mr_handle_t *get_flush_buff_gpu_mr_handle() const
@@ -427,13 +422,14 @@ private:
 	 */
 	std::deque<nccl_net_ofi_gin_op_req_t *> pending_requests;
 
-	/* Pre-allocated host buffer used as the local DMA target for iflush
-	   fi_read operations. One cache-line slot per rail. */
-	void *flush_buff = nullptr;
-	nccl_ofi_gin_mr_handle_t *flush_buff_mr_handle = nullptr;
+	/* Pool of registered host slot blocks used as the local DMA target for
+	   iflush fi_read operations. Each iflush takes its own block (one
+	   cache-line slot per rail), so concurrent flushes never share
+	   completion state. */
+	std::unique_ptr<nccl_ofi_freelist, decltype(&freelist_deleter)> flush_buff_fl;
 
 	/* GPU-resident flush buffer — source of the local fi_read. The NIC
-	   reads from this GPU buffer into flush_buff (host) via loopback,
+	   reads from this GPU buffer into a flush slot block via loopback,
 	   which forces the NIC to drain its PCIe write/read queue. */
 	void *flush_buff_gpu = nullptr;
 	nccl_ofi_gin_mr_handle_t *flush_buff_gpu_mr_handle = nullptr;
