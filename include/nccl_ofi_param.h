@@ -408,4 +408,9 @@ OFI_NCCL_PARAM(NVTX_TRACE_DIMENSION, nvtx_trace_dimension,  "NVTX_TRACE_DIMENSIO
 OFI_NCCL_PARAM_VALUE_SET(GDAKI_EFA_HW_COUNTER, (AUTO)(ON)(OFF))
 OFI_NCCL_PARAM(GDAKI_EFA_HW_COUNTER, gdaki_efa_hw_counter, "GDAKI_EFA_HW_COUNTER", GDAKI_EFA_HW_COUNTER::AUTO)
 
+/*
+ * Profiler plugin path.
+ */
+OFI_NCCL_PARAM(std::string, profiler_plugin, "PROFILER_PLUGIN", "");
+
 #endif // End NCCL_OFI_PARAM_H_

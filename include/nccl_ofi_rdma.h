@@ -29,6 +29,9 @@
 #if HAVE_NVTX_TRACING
 #include <nvtx3/nvToolsExt.h>
 #endif
+#if HAVE_PROFILING
+#include "tracing_impl/nccl_ofi_profiler_v1.h"
+#endif
 
 /* Maximum number of rails supported. This defines the size of
  * messages exchanged during connection establishment (linear
@@ -189,6 +192,12 @@ public:
 
 	/* Base address of the registered memory region for offset calculation */
 	uintptr_t base_addr;
+
+#if HAVE_PROFILING
+	/* Memory type derived from fi_mr_attr.iface at registration time. Cached here so the
+	 * profiling interface does not need to classify the buffer on each transfer. */
+	nccl_ofi_profile_mem_type_t prof_mem_type = NCCL_OFI_PROFILE_MEM_TYPE_UNKNOWN;
+#endif
 };
 
 /* @brief Control message Flags
@@ -458,6 +467,13 @@ public:
 	/* Size of completed request */
 	size_t size;
 
+#if HAVE_PROFILING
+	uint64_t req_start_time;
+	uint64_t seg_start_time[MAX_NUM_RAILS];
+	uint64_t first_seg_complete_time;
+	uint64_t last_seg_complete_time;
+#endif
+
 	/* State of request */
 	nccl_net_ofi_rdma_req_state_t state;
 
@@ -581,6 +597,13 @@ public:
 	/* Comm ID provided by remote endpoint */
 	uint32_t remote_comm_id;
 
+#if HAVE_PROFILING
+	/* The rank of the remote endpoint (for profiling) */
+	uint32_t remote_rank;
+	/* The device id of the remote endpoint (for profiling) */
+	uint32_t remote_dev_id;
+#endif
+
 	uint16_t next_msg_seq_num;
 
 	/* For grouped receives: how many sends remain for the current msg_seq_num */
@@ -690,6 +713,9 @@ typedef struct nccl_ofi_recv_eager_entry {
 	int32_t tag;
 	size_t recv_len;  /* payload length (excluding header) */
 	bool handled;     /* true = data copied, awaiting removal at front */
+#if HAVE_PROFILING
+	uint64_t eager_recv_time;  /* Time of receive eager (for profiling) */
+#endif
 } nccl_ofi_recv_eager_entry_t;
 
 /*
@@ -827,6 +853,13 @@ public:
 	/* Comm ID provided by remote endpoint */
 	uint32_t remote_comm_id;
 
+#if HAVE_PROFILING
+	/* Remote end point rank (for profiling) */
+	uint32_t remote_rank;
+	/* The device id of the remote endpoint (for profiling) */
+	uint32_t remote_dev_id;
+#endif
+
 	uint16_t next_msg_seq_num;
 
 	nccl_ofi_msgbuff *msgbuff;
@@ -955,6 +988,12 @@ public:
 	nvtxRangeId_t trace_id;
 	nvtxRangeId_t seg_trace_id[MAX_NUM_RAILS];
 #endif
+#if HAVE_PROFILING
+	/* Start time/size of eager and fi_write/data per rail (for profiling) */
+	uint64_t eager_start_time;
+	uint64_t fi_write_start_time[MAX_NUM_RAILS];
+	size_t send_size;
+#endif
 
 	int free(bool dec_inflight_reqs) override;
 	int post() override;
@@ -990,6 +1029,10 @@ public:
 #if HAVE_NVTX_TRACING
 	nvtxRangeId_t trace_id;
 	nvtxRangeId_t write_ctrl_trace_id;
+#endif
+#if HAVE_PROFILING
+	/* Control message request write start time (for profiling). */
+	uint64_t ctrl_req_start_time = 0;
 #endif
 
 	int free(bool dec_inflight_reqs) override;
@@ -1086,6 +1129,11 @@ public:
 	int post() override;
 };
 
+#if HAVE_PROFILING
+/* Helper for getting the MR handle of an rx (bounce) buffer request. */
+nccl_net_ofi_rdma_mr_handle_t *nccl_ofi_prof_get_rx_buff_mr_handle(nccl_net_ofi_rdma_req *rx_buff_req);
+#endif
+
 class rdma_send_close_req : public nccl_net_ofi_rdma_req {
 public:
 	/* The receive side originates the close handshake (sends a
@@ -1175,6 +1223,13 @@ typedef struct nccl_ofi_rdma_connection_info {
 	/* A comm identitifer that uniquely identifies the comm on the sender
 	   side. The receiver must use this ID when sending messages to sender */
 	uint32_t comm_id;
+#if HAVE_PROFILING
+	/* The rank id (for profiling) */
+	uint32_t rank;
+	/* The device id of the sending side (for profiling). Uses the padding before ep_names, so
+	 * the message size is unchanged. */
+	uint32_t dev_id;
+#endif
 
 	/* Arrays of `MAX_NUM_RAILS` `nccl_ofi_rdma_ep_name_t`
 	 * structs. The member `num_rails` and `num_control_rails` indicate
@@ -1188,8 +1243,16 @@ typedef struct nccl_ofi_rdma_connection_info {
 
 } nccl_ofi_rdma_connection_info_t;
 /* Since this is a message on the wire, check that it has the expected size */
+#if HAVE_PROFILING
+/* NOTE: for profiling usage, all ranks must be built with profiling enabled. 
+ * A rank with profiling enabled cannot talk to another without profiling 
+ * enabled, and vice versa. */
+static_assert(sizeof(nccl_ofi_rdma_connection_info_t) == 568,
+			  "Wrong size for RDMA connect message");
+#else
 static_assert(sizeof(nccl_ofi_rdma_connection_info_t) == 560,
 			  "Wrong size for RDMA connect message");
+#endif
 
 class nccl_net_ofi_rdma_listen_comm : public nccl_net_ofi_listen_comm {
 public:
